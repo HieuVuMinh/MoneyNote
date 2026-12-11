@@ -5,13 +5,14 @@ import { isValidDate } from './util.js';
 export const APP_ID = 'so-thu-chi';
 export const SCHEMA = 1;
 
-export function buildBackup({ transactions, categories, wallets }, nowIso) {
-  return { app: APP_ID, schema: SCHEMA, exportedAt: nowIso, data: { transactions, categories, wallets } };
+export function buildBackup({ transactions, categories, wallets, recurring = [], budgets = { total: null, byCat: {} } }, nowIso) {
+  return { app: APP_ID, schema: SCHEMA, exportedAt: nowIso, data: { transactions, categories, wallets, recurring, budgets } };
 }
 
 const isStr = (v) => typeof v === 'string' && v.length > 0;
 const isId = (v) => isStr(v) && v.length <= 64;
 export const MAX_AMOUNT = 999_999_999_999; // 12 chữ số, khớp bàn phím nhập tay
+export const MAX_RECURRING = 100;
 const TYPES = ['thu', 'chi'];
 
 // Trả { ok, errors, data }. Chỉ giữ các trường đã biết, nên file lạ không nhét thêm được gì vào DB.
@@ -70,5 +71,37 @@ export function validateBackup(obj) {
   if (errors.length) return { ok: false, errors };
   // App ghi giao dịch mới vào ví 'default', nên backup phải có ví này.
   if (!walletIds.has('default')) return { ok: false, errors: ['File backup thiếu ví mặc định.'] };
-  return { ok: true, errors: [], data: { transactions, categories, wallets } };
+
+  // Khoản lặp lại và ngân sách có từ bản sau; backup cũ không có hai phần này vẫn nhập được.
+  const isAmount = (v) => Number.isSafeInteger(v) && v > 0 && v <= MAX_AMOUNT;
+  // Năm giới hạn 2000–2100: năm lạ (0001, 9999) làm phép cộng tháng sinh ra ngày sai định dạng.
+  const isMonth = (v) => typeof v === 'string' && /^(20\d\d|2100)-(0[1-9]|1[0-2])$/.test(v);
+  if (Array.isArray(d.recurring) && d.recurring.length > MAX_RECURRING) return { ok: false, errors: [`File có quá nhiều khoản lặp lại (tối đa ${MAX_RECURRING}).`] };
+  const recurring = [];
+  const ruleIds = new Set();
+  (Array.isArray(d.recurring) ? d.recurring : []).forEach((r, i) => {
+    const typeOk = r && TYPES.includes(r.type) && categories.some((c) => c.id === r.categoryId && c.type === r.type);
+    // Mã khoản tối đa 40 ký tự để mã giao dịch sinh ra (rec-<mã>-<tháng>) không vượt giới hạn 64.
+    if (!r || !isId(r.id) || !/^[\w-]{1,40}$/.test(r.id) || ruleIds.has(r.id) || !typeOk || !isAmount(r.amount) ||
+        !Number.isInteger(r.day) || r.day < 1 || r.day > 31 || !isMonth(r.from) || !(r.done == null || isMonth(r.done))) {
+      errors.push(`Khoản lặp lại thứ ${i + 1} không hợp lệ.`); return;
+    }
+    ruleIds.add(r.id);
+    recurring.push({
+      id: r.id, type: r.type, amount: r.amount, categoryId: r.categoryId,
+      note: typeof r.note === 'string' ? r.note.slice(0, 100) : '', day: r.day, from: r.from, done: r.done ?? null,
+    });
+  });
+  if (errors.length) return { ok: false, errors };
+
+  // Mức ngân sách sai hoặc của hạng mục không còn thì bỏ qua, không vì thế mà từ chối cả file.
+  const budgets = { total: null, byCat: {} };
+  const b = d.budgets;
+  if (b && typeof b === 'object') {
+    if (isAmount(b.total)) budgets.total = b.total;
+    if (b.byCat && typeof b.byCat === 'object') {
+      for (const c of categories) if (c.type === 'chi' && Object.hasOwn(b.byCat, c.id) && isAmount(b.byCat[c.id])) budgets.byCat[c.id] = b.byCat[c.id];
+    }
+  }
+  return { ok: true, errors: [], data: { transactions, categories, wallets, recurring, budgets } };
 }

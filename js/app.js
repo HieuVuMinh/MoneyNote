@@ -1,8 +1,9 @@
 import { h, today, monthOf, shiftMonth, daysInMonth, fmt, compact, uid, pad, isValidDate } from './util.js';
 import { db, DEFAULT_WALLET } from './db.js';
 import { parseMoneyNote, planImport, SOURCE } from './moneynote.js';
-import { buildBackup, validateBackup } from './backup.js';
+import { buildBackup, validateBackup, MAX_RECURRING } from './backup.js';
 import { byMonth, byYear, average, axis, hasMoney } from './report.js';
+import { dueRecurring, budgetStatus, compare } from './plan.js';
 
 const main = document.getElementById('main');
 const bannersEl = document.getElementById('banners');
@@ -16,6 +17,8 @@ const state = {
   day: today(),
   form: blankForm(),
   cats: [],
+  recurring: [], // khoản lặp lại hàng tháng
+  budgets: { total: null, byCat: {} }, // mức chi tối đa mỗi tháng: tổng và theo hạng mục
   updateReady: false,
   hideInstallHint: false,
   saving: false,
@@ -28,6 +31,8 @@ const state = {
 
 const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 const catById = (id) => state.cats.find((c) => c.id === id);
+// Mức ngân sách của một hạng mục; tra bằng hasOwn để mã hạng mục kiểu "constructor" không ra giá trị rác.
+const budgetOf = (id) => (Object.hasOwn(state.budgets.byCat, id) ? state.budgets.byCat[id] : null);
 const sum = (list, type) => list.filter((t) => t.type === type).reduce((a, t) => a + t.amount, 0);
 const monthLabel = (m) => `Tháng ${+m.slice(5)}/${m.slice(0, 4)}`;
 const dayLabel = (d) => `${+d.slice(8)}/${+d.slice(5, 7)}/${d.slice(0, 4)}`;
@@ -51,7 +56,7 @@ function modal(build) {
     let done = false;
     const close = (value) => { if (done) return; done = true; dlg.close(); dlg.remove(); resolve(value); };
     dlg.addEventListener('cancel', (e) => { e.preventDefault(); close(null); });
-    dlg.append(...[build(close)].flat().filter(Boolean));
+    dlg.append(...[build(close)].flat(Infinity).filter(Boolean));
     document.body.append(dlg);
     dlg.showModal();
   });
@@ -110,7 +115,7 @@ async function render() {
       h('button', { class: 'btn', onclick: () => location.reload() }, 'Tải lại app'));
   }
   if (seq !== renderSeq) return;
-  main.replaceChildren(...[view].flat().filter(Boolean));
+  main.replaceChildren(...[view].flat(Infinity).filter(Boolean));
   renderBanners();
 }
 
@@ -150,12 +155,25 @@ tabsEl.addEventListener('click', (e) => {
 
 // ---------- Tab Nhập ----------
 
-function viewNhap() {
+async function viewNhap() {
   const f = state.form;
   const editing = !!f.id;
   const cats = state.cats.filter((c) => c.type === f.type && (!c.hidden || c.id === f.categoryId));
   const amount = Number(f.amount || 0);
   const canSave = !!f.categoryId && (amount > 0 || editing);
+
+  // Hạng mục đang chọn có ngân sách thì báo luôn tháng đó đã tiêu tới đâu, tính cả khoản đang nhập.
+  let budgetLine = null;
+  const limit = f.type === 'chi' && f.categoryId ? budgetOf(f.categoryId) : null;
+  if (limit) {
+    const month = monthOf(f.date);
+    const others = (await db.transactionsBetween(`${month}-01`, `${month}-31`))
+      .filter((t) => t.type === 'chi' && t.categoryId === f.categoryId && t.id !== f.id);
+    const st = budgetStatus(sum(others, 'chi') + amount, limit, month, today());
+    budgetLine = h('p', { class: `muted budget-line${st.over ? ' chi' : ''}` },
+      `Ngân sách ${monthLabel(month).toLowerCase()}: ${fmt(limit - st.left)} / ${fmt(limit)} · `,
+      st.over ? `vượt ${fmt(-st.left)}` : `còn ${fmt(st.left)}`);
+  }
 
   const key = (label, fn) => h('button', { onclick: () => { fn(); render(); } }, label);
   const digit = (d) => key(d, () => { const next = (f.amount + d).replace(/^0+/, ''); if (next.length <= 12) f.amount = next; });
@@ -167,11 +185,12 @@ function viewNhap() {
         t === 'chi' ? 'Chi' : 'Thu'))),
     h('div', { class: `amount ${f.type}` }, `${fmt(amount)} ₫`),
     h('div', { class: 'field' },
-      h('input', { type: 'date', value: f.date, onchange: (e) => { if (isValidDate(e.target.value)) f.date = e.target.value; else e.target.value = f.date; } }),
+      h('input', { type: 'date', value: f.date, onchange: (e) => { if (isValidDate(e.target.value)) { f.date = e.target.value; render(); } else e.target.value = f.date; } }),
       h('input', { type: 'text', placeholder: 'Ghi chú', maxlength: 100, value: f.note, autocomplete: 'off', oninput: (e) => { f.note = e.target.value; } })),
     h('div', { class: 'cats' }, cats.map((c) =>
       h('button', { class: `cat${c.id === f.categoryId ? ' on' : ''}`, onclick: () => { f.categoryId = c.id; render(); } },
         h('span', { class: 'e' }, c.icon), h('span', null, c.name)))),
+    budgetLine,
     h('div', { class: 'keys' },
       ['1', '2', '3', '4', '5', '6', '7', '8', '9'].map(digit),
       digit('000'), digit('0'), key('⌫', () => { f.amount = f.amount.slice(0, -1); })),
@@ -240,12 +259,22 @@ function monthNav() {
 
 const monthTransactions = () => db.transactionsBetween(`${state.month}-01`, `${state.month}-31`);
 
-function totalsCard(txs) {
+// Mũi tên tăng giảm so với kỳ trước. Chi tăng là xấu (đỏ), thu tăng là tốt (xanh).
+function deltaTag(type, current, previous, suffix = '') {
+  const pct = compare(current, previous);
+  if (pct === null) return null;
+  if (pct === 0) return h('span', { class: 'delta' }, `= ${suffix}`.trim());
+  const good = type === 'chi' ? pct < 0 : pct > 0;
+  return h('span', { class: `delta ${good ? 'thu' : 'chi'}` }, `${pct > 0 ? '▲' : '▼'} ${fmt(Math.abs(pct))}%${suffix ? ` ${suffix}` : ''}`);
+}
+
+// prevTxs: giao dịch của kỳ trước, nếu có thì hiện thêm mức tăng giảm.
+function totalsCard(txs, prevTxs) {
   const thu = sum(txs, 'thu');
   const chi = sum(txs, 'chi');
   return h('div', { class: 'card totals' },
-    h('div', null, 'Thu', h('strong', { class: 'thu' }, fmt(thu))),
-    h('div', null, 'Chi', h('strong', { class: 'chi' }, fmt(chi))),
+    h('div', null, 'Thu', h('strong', { class: 'thu' }, fmt(thu)), prevTxs && deltaTag('thu', thu, sum(prevTxs, 'thu'))),
+    h('div', null, 'Chi', h('strong', { class: 'chi' }, fmt(chi)), prevTxs && deltaTag('chi', chi, sum(prevTxs, 'chi'))),
     h('div', null, 'Còn lại', h('strong', null, fmt(thu - chi))));
 }
 
@@ -323,12 +352,14 @@ function reportBack() {
 const setMonth = (key) => { state.month = key; state.day = key === monthOf(today()) ? today() : `${key}-01`; };
 
 // onPick(categoryId): chạm vào một hạng mục để xem chi tiết.
-function breakdown(txs, type, title, onPick) {
+function breakdown(txs, type, title, onPick, prevTxs, prevWord) {
   const total = sum(txs, type);
   if (!total) return null;
   const by = new Map();
   for (const t of txs) if (t.type === type) by.set(t.categoryId, (by.get(t.categoryId) || 0) + t.amount);
   const rows = [...by].sort((a, b) => b[1] - a[1]);
+  const prevBy = new Map();
+  for (const t of prevTxs || []) if (t.type === type) prevBy.set(t.categoryId, (prevBy.get(t.categoryId) || 0) + t.amount);
   return h('div', { class: 'card' },
     h('h2', null, title),
     rows.map(([id, amount]) => {
@@ -341,9 +372,39 @@ function breakdown(txs, type, title, onPick) {
             h('span', { class: 'grow ellipsis' }, c?.name || 'Hạng mục đã mất'),
             h('span', { class: 'muted' }, `${String(pct).replace('.', ',')}%`),
             h('span', { class: 'amt' }, fmt(amount))),
-          h('div', { class: 'bar' }, h('i', { style: { width: `${pct}%`, background: c?.color || '#888888' } }))),
+          h('div', { class: 'bar' }, h('i', { style: { width: `${pct}%`, background: c?.color || '#888888' } })),
+          prevTxs && (prevBy.has(id)
+            ? deltaTag(type, amount, prevBy.get(id), prevWord)
+            : h('span', { class: 'delta' }, noPrevText(prevWord)))),
         h('span', { class: 'chev' }, '›'));
     }));
+}
+
+const noPrevText = (prevWord) => (prevWord.includes('cùng kỳ') ? 'cùng kỳ tháng trước không có' : 'tháng trước không có');
+
+// Thẻ ngân sách của tháng đang xem: tổng chi và từng hạng mục có đặt mức.
+function budgetCard(txs) {
+  const { total } = state.budgets;
+  const spentBy = new Map();
+  for (const t of txs) if (t.type === 'chi') spentBy.set(t.categoryId, (spentBy.get(t.categoryId) || 0) + t.amount);
+  const row = (icon, name, spent, limit) => {
+    const st = budgetStatus(spent, limit, state.month, today());
+    return h('div', { class: 'item' },
+      h('span', { class: 'e' }, icon),
+      h('span', { class: 'grow' },
+        h('div', { class: 'row' },
+          h('span', { class: 'grow ellipsis' }, name),
+          h('span', { class: 'amt' }, `${fmt(spent)} / ${fmt(limit)}`)),
+        h('div', { class: 'bar' }, h('i', { style: { width: `${Math.min(st.pct, 100)}%`, background: st.over ? 'var(--chi)' : 'var(--accent)' } })),
+        h('span', { class: `delta${st.over ? ' chi' : ''}` }, st.over
+          ? `Vượt ${fmt(-st.left)}`
+          : `Còn ${fmt(st.left)}${st.perDay !== null ? ` · ${fmt(st.perDay)} mỗi ngày cho ${st.daysLeft} ngày còn lại` : ''}`)));
+  };
+  const rows = [
+    total && row('💰', 'Tổng chi', sum(txs, 'chi'), total),
+    ...state.cats.filter((c) => budgetOf(c.id)).map((c) => row(c.icon, c.name, spentBy.get(c.id) || 0, budgetOf(c.id))),
+  ].filter(Boolean);
+  return rows.length ? h('div', { class: 'card' }, h('h2', null, 'Ngân sách tháng'), rows) : null;
 }
 
 function reportScope() {
@@ -439,14 +500,21 @@ async function viewBaoCao() {
       openCat: (cat, picked) => reportGo(picked ? { cat, scope: 'nam', year: +picked.key } : { cat }),
     })];
   }
-  const txs = await monthTransactions();
+  const prevMonth = shiftMonth(state.month, -1);
+  // Tháng đang chạy dở thì chỉ so với cùng số ngày đầu của tháng trước, để nửa tháng không bị so với cả tháng.
+  const partial = state.month === monthOf(today());
+  const prevTo = partial ? `${prevMonth}-${today().slice(8)}` : `${prevMonth}-31`;
+  const prevWord = partial ? 'so với cùng kỳ tháng trước' : 'so với tháng trước';
+  const [txs, prevTxs] = await Promise.all([monthTransactions(), db.transactionsBetween(`${prevMonth}-01`, prevTo)]);
   return [
     reportScope(),
     monthNav(),
-    totalsCard(txs),
+    totalsCard(txs, prevTxs),
+    partial && txs.length && prevTxs.length ? h('p', { class: 'muted', style: { margin: '-6px 4px 10px' } }, `Mũi tên ▲▼ so với ${today().slice(8) * 1} ngày đầu tháng trước.`) : null,
     txs.length ? null : h('div', { class: 'card muted' }, 'Tháng này chưa có giao dịch.'),
-    breakdown(txs, 'chi', 'Chi theo hạng mục', (id) => reportGo({ cat: { id, type: 'chi' } })),
-    breakdown(txs, 'thu', 'Thu theo hạng mục', (id) => reportGo({ cat: { id, type: 'thu' } })),
+    budgetCard(txs),
+    breakdown(txs, 'chi', 'Chi theo hạng mục', (id) => reportGo({ cat: { id, type: 'chi' } }), prevTxs, prevWord),
+    breakdown(txs, 'thu', 'Thu theo hạng mục', (id) => reportGo({ cat: { id, type: 'thu' } }), prevTxs, prevWord),
   ];
 }
 
@@ -540,6 +608,23 @@ async function viewCaiDat() {
       h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: () => guard(importMoneyNote) }, 'Chọn file MoneyNote')),
     h('div', { class: 'card' },
       h('div', { class: 'row' },
+        h('h2', { class: 'grow', style: { margin: 0 } }, 'Khoản lặp lại hàng tháng'),
+        h('button', { class: 'btn small ghost', onclick: () => guard(() => editRecurring(null)) }, '+ Thêm')),
+      state.recurring.length ? state.recurring.map((r) => {
+        const c = catById(r.categoryId);
+        return h('button', { class: 'item', onclick: () => guard(() => editRecurring(r)) },
+          h('span', { class: 'e' }, c?.icon || '❔'),
+          h('span', { class: 'grow' },
+            h('div', { class: 'ellipsis' }, r.note || c?.name || 'Hạng mục đã mất'),
+            h('div', { class: 'muted' }, `Ngày ${r.day} hàng tháng`)),
+          h('span', { class: `amt ${r.type}` }, `${r.type === 'chi' ? '−' : '+'}${fmt(r.amount)}`));
+      }) : h('p', { class: 'muted' }, 'Ví dụ tiền nhà, gói cước, lương. Tới ngày, app tự ghi giao dịch khi bạn mở app.')),
+    h('div', { class: 'card' },
+      h('h2', null, 'Ngân sách tháng'),
+      h('p', { class: 'muted' }, budgetSummary()),
+      h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: () => guard(editBudgets) }, 'Đặt ngân sách')),
+    h('div', { class: 'card' },
+      h('div', { class: 'row' },
         h('h2', { class: 'grow', style: { margin: 0 } }, 'Hạng mục'),
         h('button', { class: 'btn small ghost', onclick: () => guard(() => editCategory(null)) }, '+ Thêm')),
       state.cats.map(catRow)),
@@ -553,6 +638,125 @@ async function viewCaiDat() {
 }
 
 async function loadCats() { state.cats = await db.categories(); }
+
+// ---------- Khoản lặp lại và ngân sách ----------
+
+async function loadPlan() {
+  state.recurring = (await db.getSetting('recurring')) || [];
+  state.budgets = (await db.getSetting('budgets')) || { total: null, byCat: {} };
+}
+
+// Ô nhập số tiền: chỉ giữ chữ số, tối đa 12 chữ số như bàn phím nhập tay.
+const moneyInput = (value) => h('input', { type: 'text', inputmode: 'numeric', maxlength: 15, autocomplete: 'off', value: value ? fmt(value) : '',
+  oninput: (e) => { const n = readMoney(e.target); e.target.value = n ? fmt(n) : ''; } });
+const readMoney = (input) => Number(input.value.replace(/\D/g, '').slice(0, 12)) || 0;
+
+// Ghi các khoản lặp lại đã tới hạn. Gọi khi mở app, khi app trở lại từ nền, và sau khi sửa danh sách khoản.
+let recurringBusy = false;
+async function runRecurring() {
+  if (recurringBusy || !state.recurring.length) return;
+  recurringBusy = true;
+  try {
+    if (!dueRecurring(state.recurring, today(), DEFAULT_WALLET, Date.now()).transactions.length) return;
+    const { transactions, rules } = await db.updateRecurring((fresh) => dueRecurring(fresh, today(), DEFAULT_WALLET, Date.now()));
+    state.recurring = rules;
+    if (!transactions.length) return;
+    await bumpChanges(transactions.length);
+    toast(`Đã ghi ${transactions.length} khoản lặp lại tới hạn`);
+    render();
+  } finally { recurringBusy = false; }
+}
+
+async function editRecurring(rule) {
+  const thisMonth = monthOf(today());
+  const type = h('select', null, h('option', { value: 'chi' }, 'Chi'), h('option', { value: 'thu' }, 'Thu'));
+  type.value = rule?.type || 'chi';
+  const category = h('select');
+  const fillCats = () => category.replaceChildren(...state.cats
+    .filter((c) => c.type === type.value && (!c.hidden || c.id === rule?.categoryId))
+    .map((c) => h('option', { value: c.id }, `${c.icon} ${c.name}`)));
+  fillCats();
+  if (rule) category.value = rule.categoryId;
+  type.addEventListener('change', fillCats);
+  const amount = moneyInput(rule?.amount);
+  const day = h('input', { type: 'number', inputmode: 'numeric', min: 1, max: 31, value: rule?.day || +today().slice(8) });
+  const note = h('input', { type: 'text', maxlength: 100, value: rule?.note || '' });
+  const start = h('select', null, h('option', { value: thisMonth }, `${monthLabel(thisMonth)} (tháng này)`),
+    h('option', { value: shiftMonth(thisMonth, 1) }, monthLabel(shiftMonth(thisMonth, 1))));
+
+  const readValue = () => ({ categoryId: category.value, amount: readMoney(amount), day: Math.trunc(Number(day.value)), note: note.value.trim().slice(0, 100) });
+  const check = () => {
+    const v = readValue();
+    if (!catById(v.categoryId)) return 'Chưa chọn hạng mục';
+    if (!(v.amount > 0)) return 'Số tiền phải lớn hơn 0';
+    if (!(v.day >= 1 && v.day <= 31)) return 'Ngày phải từ 1 tới 31';
+    if (!rule && state.recurring.length >= MAX_RECURRING) return `Tối đa ${MAX_RECURRING} khoản lặp lại`;
+    return null;
+  };
+  const action = await modal((close) => [
+    h('h3', null, rule ? 'Sửa khoản lặp lại' : 'Thêm khoản lặp lại'),
+    !rule && h('label', null, 'Loại', type),
+    h('label', null, 'Hạng mục', category),
+    h('label', null, 'Số tiền', amount),
+    h('label', null, 'Ngày trong tháng (tháng ngắn thì lấy ngày cuối tháng)', day),
+    h('label', null, 'Ghi chú', note),
+    !rule && h('label', null, 'Bắt đầu từ', start),
+    !rule && h('p', { class: 'muted' }, 'Chọn tháng này mà ngày đã qua thì app ghi luôn khoản của tháng này.'),
+    rule && h('p', { class: 'muted' }, 'Thay đổi chỉ áp dụng cho các tháng chưa ghi. Giao dịch đã ghi thì sửa ở Lịch.'),
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn ghost', onclick: () => close(null) }, 'Huỷ'),
+      rule && h('button', { class: 'btn danger', onclick: () => close('delete') }, 'Xoá'),
+      // Kiểm trước khi đóng, để nhập sai không mất những gì vừa gõ.
+      h('button', { class: 'btn', onclick: () => { const problem = check(); if (problem) toast(problem); else close('save'); } }, 'Lưu')),
+  ]);
+  if (!action) return;
+
+  const value = readValue();
+  const created = { id: uid(), type: type.value, ...value, from: start.value, done: null };
+  // Sửa trên danh sách vừa đọc từ DB, không phải bản trong bộ nhớ, để không làm mất mốc "đã ghi tới tháng nào".
+  const { rules } = await db.updateRecurring((fresh) => ({
+    transactions: [],
+    rules: action === 'delete' ? fresh.filter((r) => r.id !== rule.id)
+      : rule ? fresh.map((r) => (r.id === rule.id ? { ...r, ...value } : r))
+        : [...fresh, created].slice(0, MAX_RECURRING),
+  }));
+  state.recurring = rules;
+  await bumpChanges();
+  toast(action === 'delete' ? 'Đã xoá khoản lặp lại' : 'Đã lưu khoản lặp lại');
+  render();
+  await runRecurring();
+}
+
+function budgetSummary() {
+  const { total } = state.budgets;
+  const n = state.cats.filter((c) => budgetOf(c.id)).length;
+  if (!total && !n) return 'Chưa đặt. Đặt mức chi tối đa mỗi tháng để app báo đã tiêu tới đâu, ở Báo cáo và ngay lúc nhập.';
+  return [total && `Tổng chi: ${fmt(total)}`, n && `${n} hạng mục có mức riêng`].filter(Boolean).join(' · ');
+}
+
+async function editBudgets() {
+  const total = moneyInput(state.budgets.total);
+  const cats = state.cats.filter((c) => c.type === 'chi' && (!c.hidden || budgetOf(c.id)));
+  const inputs = cats.map((c) => [c, moneyInput(budgetOf(c.id))]);
+  const ok = await modal((close) => [
+    h('h3', null, 'Ngân sách mỗi tháng'),
+    h('p', { class: 'muted' }, 'Để trống ô nào thì không đặt mức cho ô đó.'),
+    h('label', null, '💰 Tổng chi cả tháng', total),
+    inputs.map(([c, input]) => h('label', null, `${c.icon} ${c.name}`, input)),
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn ghost', onclick: () => close(false) }, 'Huỷ'),
+      h('button', { class: 'btn', onclick: () => close(true) }, 'Lưu')),
+  ]);
+  if (!ok) return;
+  const byCat = {};
+  for (const [c, input] of inputs) { const v = readMoney(input); if (v > 0) byCat[c.id] = v; }
+  const next = { total: readMoney(total) || null, byCat };
+  await db.setSetting('budgets', next);
+  state.budgets = next;
+  await bumpChanges();
+  toast('Đã lưu ngân sách');
+  render();
+}
 
 async function editCategory(cat) {
   const name = h('input', { type: 'text', maxlength: 30, value: cat?.name || '' });
@@ -635,9 +839,11 @@ async function importBackup() {
   await markBackedUp(); // dữ liệu vừa lấy từ file nên file đó chính là bản backup
   Object.assign(state.report, { cat: null, stack: [], pick: null });
   await loadCats();
+  await loadPlan();
   state.form = blankForm();
   toast('Đã nhập backup');
   render();
+  await runRecurring();
 }
 
 // ---------- Nhập từ MoneyNote ----------
@@ -709,6 +915,7 @@ async function checkUpdate() {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
   swReg?.update().catch(() => {});
+  guard(runRecurring);
   const now = today();
   if (now === state.openedOn) return;
   const stale = state.openedOn;
@@ -724,8 +931,10 @@ const VIEWS = { nhap: viewNhap, lich: viewLich, baocao: viewBaoCao, caidat: view
 
 guard(async () => {
   await loadCats();
+  await loadPlan();
   await render();
   // Xin lưu bền để hệ thống không dọn dữ liệu khi máy thiếu dung lượng.
   navigator.storage?.persist?.().catch(() => {});
   registerSW().catch((e) => console.warn('Không đăng ký được service worker', e));
+  await runRecurring(); // để sau cùng: lỗi ở đây không được chặn việc đăng ký chế độ offline
 });

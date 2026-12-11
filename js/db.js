@@ -83,17 +83,36 @@ export const db = {
   getSetting: (key) => run(['settings'], 'readonly', (s) => { const r = s.settings.get(key); return () => r.result?.value; }),
   setSetting: (key, value) => run(['settings'], 'readwrite', (s) => { s.settings.put({ key, value }); }),
 
-  exportAll: () => run(['transactions', 'categories', 'wallets'], 'readonly', (s) => {
+  exportAll: () => run(['transactions', 'categories', 'wallets', 'settings'], 'readonly', (s) => {
     const [t, c, w] = [all(s.transactions), all(s.categories), all(s.wallets)];
-    return () => ({ transactions: t(), categories: c(), wallets: w() });
+    const [r, b] = [s.settings.get('recurring'), s.settings.get('budgets')];
+    return () => ({ transactions: t(), categories: c(), wallets: w(), recurring: r.result?.value || [], budgets: b.result?.value || { total: null, byCat: {} } });
+  }),
+
+  // Ghi các giao dịch vừa sinh từ khoản lặp lại cùng lúc với mốc "đã sinh tới tháng nào",
+  // để không bao giờ có cảnh giao dịch đã ghi mà mốc chưa cập nhật.
+  // Danh sách khoản được đọc lại ngay trong transaction ghi, rồi mới đưa cho `change` tính,
+  // nên một tab mở từ trước (bộ nhớ cũ) không thể sinh lại tháng đã ghi hay ghi đè khoản vừa sửa ở tab khác.
+  // change(rules) trả { rules, transactions }; hàm này trả lại đúng kết quả đó.
+  updateRecurring: (change) => run(['transactions', 'settings'], 'readwrite', (s) => {
+    let result;
+    const req = s.settings.get('recurring');
+    req.onsuccess = () => {
+      result = change(req.result?.value || []);
+      result.transactions.forEach((row) => s.transactions.put(row));
+      s.settings.put({ key: 'recurring', value: result.rules });
+    };
+    return () => result;
   }),
 
   // Thay toàn bộ dữ liệu bằng nội dung backup, trong một transaction: hỏng giữa chừng thì dữ liệu cũ còn nguyên.
-  replaceAll: (data) => run(['transactions', 'categories', 'wallets'], 'readwrite', (s) => {
+  replaceAll: (data) => run(['transactions', 'categories', 'wallets', 'settings'], 'readwrite', (s) => {
     for (const name of ['transactions', 'categories', 'wallets']) {
       s[name].clear();
       data[name].forEach((row) => s[name].put(row));
     }
+    s.settings.put({ key: 'recurring', value: data.recurring });
+    s.settings.put({ key: 'budgets', value: data.budgets });
   }),
 
   // Xoá mọi giao dịch của một nguồn rồi ghi lô mới, cùng một transaction.

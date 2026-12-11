@@ -127,3 +127,7 @@ dialog .btn-row { flex-wrap: wrap; }
 .item .amt + .amt { min-width: 96px; text-align: right; }
 .totals.two { grid-template-columns: 1fr 1fr; }
 .chev { color: var(--muted); font-size: 18px; }
+.delta { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; }
+.delta.thu { color: var(--thu); } .delta.chi { color: var(--chi); }
+.budget-line { margin: 8px 0 0; }
+dialog { max-height: 86vh; overflow-y: auto; }
