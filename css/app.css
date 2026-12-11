@@ -126,3 +126,4 @@ dialog .btn-row { flex-wrap: wrap; }
 .picked { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
 .item .amt + .amt { min-width: 96px; text-align: right; }
 .totals.two { grid-template-columns: 1fr 1fr; }
+.chev { color: var(--muted); font-size: 18px; }

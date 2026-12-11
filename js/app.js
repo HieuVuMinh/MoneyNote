@@ -20,8 +20,10 @@ const state = {
   hideInstallHint: false,
   saving: false,
   openedOn: today(),
+  returnTab: 'lich', // tab đã mở form sửa, để sửa xong quay về đúng chỗ
   // scope: 'thang' | 'nam' | 'tatca'; pick: cột đang chọn trên biểu đồ (key của cột) hoặc null
-  report: { scope: 'thang', year: +today().slice(0, 4), pick: null },
+  // cat: hạng mục đang xem chi tiết { id, type } hoặc null; stack: các màn trước đó để nút Quay lại trở về đúng chỗ
+  report: { scope: 'thang', year: +today().slice(0, 4), pick: null, cat: null, stack: [] },
 };
 
 const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
@@ -174,7 +176,7 @@ function viewNhap() {
       ['1', '2', '3', '4', '5', '6', '7', '8', '9'].map(digit),
       digit('000'), digit('0'), key('⌫', () => { f.amount = f.amount.slice(0, -1); })),
     h('div', { class: 'btn-row' },
-      editing && h('button', { class: 'btn ghost', onclick: () => { state.form = blankForm(); state.tab = 'lich'; render(); } }, 'Huỷ'),
+      editing && h('button', { class: 'btn ghost', onclick: () => { state.form = blankForm(); state.tab = state.returnTab; render(); } }, 'Huỷ'),
       editing && h('button', { class: 'btn danger', onclick: () => guard(removeForm) }, 'Xoá'),
       h('button', { class: 'btn', disabled: !canSave, onclick: () => guard(saveForm) }, editing ? 'Lưu thay đổi' : 'Lưu')));
 }
@@ -204,7 +206,11 @@ async function doSave() {
   toast(editing ? 'Đã lưu thay đổi' : 'Đã lưu');
   // Giữ ngày đang chọn để nhập liền nhiều khoản cho cùng một ngày.
   state.form = blankForm(f.type, editing ? today() : f.date);
-  if (editing) { state.tab = 'lich'; state.month = monthOf(tx.date); state.day = tx.date; }
+  if (editing) {
+    state.tab = state.returnTab;
+    // Từ Lịch thì nhảy tới ngày của giao dịch; từ Báo cáo thì giữ nguyên kỳ đang xem.
+    if (state.tab === 'lich') { state.month = monthOf(tx.date); state.day = tx.date; }
+  }
   render();
 }
 
@@ -214,7 +220,7 @@ async function removeForm() {
   await bumpChanges();
   toast('Đã xoá');
   state.form = blankForm();
-  state.tab = 'lich';
+  state.tab = state.returnTab;
   render();
 }
 
@@ -245,7 +251,7 @@ function totalsCard(txs) {
 
 function txRow(t) {
   const c = catById(t.categoryId);
-  return h('button', { class: 'item', onclick: () => { state.form = { ...t, amount: String(t.amount) }; state.tab = 'nhap'; render(); } },
+  return h('button', { class: 'item', onclick: () => { state.form = { ...t, amount: String(t.amount) }; state.returnTab = state.tab; state.tab = 'nhap'; render(); } },
     h('span', { class: 'e' }, c?.icon || '❔'),
     h('span', { class: 'grow' },
       h('div', { class: 'ellipsis' }, c?.name || 'Hạng mục đã mất'),
@@ -286,7 +292,38 @@ async function viewLich() {
 
 // ---------- Tab Báo cáo ----------
 
-function breakdown(txs, type, title) {
+// Ghi lại màn báo cáo đang xem rồi chuyển sang màn khác; Quay lại sẽ trả về đúng màn này.
+// month: nếu có thì đồng thời chuyển sang tháng đó.
+let reportNavAt = 0;
+// Màn mới chỉ hiện sau khi đọc xong dữ liệu, nên cú chạm thứ hai của một lần chạm đúp phải bị bỏ qua.
+const reportNavBusy = () => { const now = Date.now(); if (now - reportNavAt < 350) return true; reportNavAt = now; return false; };
+
+function reportGo(change, month) {
+  if (reportNavBusy()) return;
+  const r = state.report;
+  r.stack.push({ scope: r.scope, year: r.year, pick: r.pick, cat: r.cat, month: state.month, day: state.day });
+  Object.assign(r, { pick: null }, change);
+  if (month) setMonth(month);
+  scrollTo(0, 0);
+  render();
+}
+
+function reportBack() {
+  if (reportNavBusy()) return;
+  const r = state.report;
+  const prev = r.stack.pop();
+  if (prev) {
+    Object.assign(r, { scope: prev.scope, year: prev.year, pick: prev.pick, cat: prev.cat });
+    state.month = prev.month; state.day = prev.day;
+  } else r.cat = null;
+  scrollTo(0, 0);
+  render();
+}
+
+const setMonth = (key) => { state.month = key; state.day = key === monthOf(today()) ? today() : `${key}-01`; };
+
+// onPick(categoryId): chạm vào một hạng mục để xem chi tiết.
+function breakdown(txs, type, title, onPick) {
   const total = sum(txs, type);
   if (!total) return null;
   const by = new Map();
@@ -297,14 +334,15 @@ function breakdown(txs, type, title) {
     rows.map(([id, amount]) => {
       const c = catById(id);
       const pct = Math.round((amount / total) * 1000) / 10;
-      return h('div', { class: 'item' },
+      return h('button', { class: 'item', onclick: () => onPick(id) },
         h('span', { class: 'e' }, c?.icon || '❔'),
         h('span', { class: 'grow' },
           h('div', { class: 'row' },
             h('span', { class: 'grow ellipsis' }, c?.name || 'Hạng mục đã mất'),
             h('span', { class: 'muted' }, `${String(pct).replace('.', ',')}%`),
             h('span', { class: 'amt' }, fmt(amount))),
-          h('div', { class: 'bar' }, h('i', { style: { width: `${pct}%`, background: c?.color || '#888888' } }))));
+          h('div', { class: 'bar' }, h('i', { style: { width: `${pct}%`, background: c?.color || '#888888' } }))),
+        h('span', { class: 'chev' }, '›'));
     }));
 }
 
@@ -312,7 +350,7 @@ function reportScope() {
   const r = state.report;
   const item = (scope, label) => h('button', { class: r.scope === scope ? 'on' : '', onclick: () => {
     if (scope === 'nam' && r.scope === 'thang') r.year = +state.month.slice(0, 4); // xem tiếp đúng năm của tháng đang mở
-    r.scope = scope; r.pick = null; render();
+    r.scope = scope; r.pick = null; r.cat = null; r.stack = []; render();
   } }, label);
   return h('div', { class: 'seg', style: { marginBottom: '12px' } }, item('thang', 'Tháng'), item('nam', 'Năm'), item('tatca', 'Tất cả'));
 }
@@ -345,7 +383,7 @@ function chart(buckets, picked) {
 
 // Phần chung của báo cáo năm và báo cáo tất cả các năm.
 // unit: tên một cột ('tháng' | 'năm'); full(b): tên đầy đủ của cột; drill(b): mở báo cáo chi tiết của cột.
-function periodReport(txs, buckets, { unit, full, drill, empty }) {
+function periodReport(txs, buckets, { unit, full, drill, empty, openCat }) {
   if (!txs.length) return [h('div', { class: 'card muted' }, empty)];
   const r = state.report;
   const picked = buckets.find((b) => b.key === r.pick && hasMoney(b)) || null;
@@ -368,8 +406,8 @@ function periodReport(txs, buckets, { unit, full, drill, empty }) {
     used.length > 1 && h('div', { class: 'card totals two' },
       h('div', null, `Thu trung bình mỗi ${unit}`, h('strong', { class: 'thu' }, fmt(average(buckets, 'thu')))),
       h('div', null, `Chi trung bình mỗi ${unit}`, h('strong', { class: 'chi' }, fmt(average(buckets, 'chi'))))),
-    breakdown(shown, 'chi', picked ? `Chi theo hạng mục · ${full(picked)}` : 'Chi theo hạng mục'),
-    breakdown(shown, 'thu', picked ? `Thu theo hạng mục · ${full(picked)}` : 'Thu theo hạng mục'),
+    breakdown(shown, 'chi', picked ? `Chi theo hạng mục · ${full(picked)}` : 'Chi theo hạng mục', (id) => openCat({ id, type: 'chi' }, picked)),
+    breakdown(shown, 'thu', picked ? `Thu theo hạng mục · ${full(picked)}` : 'Thu theo hạng mục', (id) => openCat({ id, type: 'thu' }, picked)),
     h('div', { class: 'card' },
       h('h2', null, `Từng ${unit}`),
       used.map((b) => h('button', { class: 'item', onclick: () => drill(b) },
@@ -381,12 +419,15 @@ function periodReport(txs, buckets, { unit, full, drill, empty }) {
 
 async function viewBaoCao() {
   const r = state.report;
+  if (r.cat) return (await viewCategory()).flat();
   if (r.scope === 'nam') {
     const txs = await db.transactionsBetween(`${r.year}-01-01`, `${r.year}-12-31`);
     return [reportScope(), yearNav(), ...periodReport(txs, byMonth(txs, r.year), {
       unit: 'tháng', empty: 'Năm này chưa có giao dịch.',
       full: (b) => monthLabel(b.key),
-      drill: (b) => { state.month = b.key; state.day = `${b.key}-01`; r.scope = 'thang'; r.pick = null; render(); },
+      drill: (b) => { setMonth(b.key); r.scope = 'thang'; r.pick = null; render(); },
+      // Đang chọn một tháng trên biểu đồ thì vào thẳng từng ngày của tháng đó.
+      openCat: (cat, picked) => (picked ? reportGo({ cat, scope: 'thang' }, picked.key) : reportGo({ cat })),
     })];
   }
   if (r.scope === 'tatca') {
@@ -395,6 +436,7 @@ async function viewBaoCao() {
       unit: 'năm', empty: 'Chưa có giao dịch nào.',
       full: (b) => `Năm ${b.key}`,
       drill: (b) => { r.year = +b.key; r.scope = 'nam'; r.pick = null; render(); },
+      openCat: (cat, picked) => reportGo(picked ? { cat, scope: 'nam', year: +picked.key } : { cat }),
     })];
   }
   const txs = await monthTransactions();
@@ -403,9 +445,62 @@ async function viewBaoCao() {
     monthNav(),
     totalsCard(txs),
     txs.length ? null : h('div', { class: 'card muted' }, 'Tháng này chưa có giao dịch.'),
-    breakdown(txs, 'chi', 'Chi theo hạng mục'),
-    breakdown(txs, 'thu', 'Thu theo hạng mục'),
+    breakdown(txs, 'chi', 'Chi theo hạng mục', (id) => reportGo({ cat: { id, type: 'chi' } })),
+    breakdown(txs, 'thu', 'Thu theo hạng mục', (id) => reportGo({ cat: { id, type: 'thu' } })),
   ];
+}
+
+// Chi tiết một hạng mục: ở chế độ Tháng là từng ngày, ở Năm là tổng từng tháng, ở Tất cả là tổng từng năm.
+async function viewCategory() {
+  const r = state.report;
+  const { id, type } = r.cat;
+  const c = catById(id);
+  const mine = (list) => list.filter((t) => t.categoryId === id && t.type === type);
+  const sign = type === 'chi' ? '−' : '+';
+  const head = (nav, txs, where) => [
+    h('div', { class: 'row', style: { marginBottom: '12px' } },
+      h('button', { class: 'btn small ghost', onclick: reportBack }, '‹ Quay lại'),
+      h('strong', { class: 'grow ellipsis' }, `${c?.icon || '❔'} ${c?.name || 'Hạng mục đã mất'}`)),
+    nav,
+    h('div', { class: 'card totals two' },
+      h('div', null, `${type === 'chi' ? 'Chi' : 'Thu'} ${where}`, h('strong', { class: type }, fmt(sum(txs, type)))),
+      h('div', null, 'Số giao dịch', h('strong', null, fmt(txs.length)))),
+  ];
+  // Danh sách các kỳ (tháng hoặc năm) có tiền, chạm để xem kỳ đó.
+  const periods = (buckets, title, full, open) => {
+    const used = buckets.filter((b) => b.count > 0); // kể cả kỳ chỉ có giao dịch 0 đồng, để vẫn mở ra xem được
+    const max = Math.max(...used.map((b) => b[type])) || 1;
+    return h('div', { class: 'card' }, h('h2', null, title),
+      used.map((b) => h('button', { class: 'item', onclick: () => open(b) },
+        h('span', { class: 'grow' },
+          h('div', { class: 'row' }, h('span', { class: 'grow' }, full(b)), h('span', { class: `amt ${type}` }, `${sign}${fmt(b[type])}`)),
+          h('div', { class: 'bar' }, h('i', { style: { width: `${(b[type] / max) * 100}%`, background: c?.color || '#888888' } }))),
+        h('span', { class: 'chev' }, '›'))));
+  };
+
+  if (r.scope === 'nam') {
+    const txs = mine(await db.transactionsBetween(`${r.year}-01-01`, `${r.year}-12-31`));
+    if (!txs.length) return [head(yearNav(), txs, `năm ${r.year}`), h('div', { class: 'card muted' }, 'Năm này không có giao dịch của hạng mục này.')];
+    return [head(yearNav(), txs, `năm ${r.year}`),
+      periods(byMonth(txs, r.year), 'Từng tháng', (b) => monthLabel(b.key), (b) => reportGo({ scope: 'thang' }, b.key))];
+  }
+  if (r.scope === 'tatca') {
+    const txs = mine(await db.allTransactions());
+    if (!txs.length) return [head(null, txs, 'tất cả các năm'), h('div', { class: 'card muted' }, 'Không có giao dịch của hạng mục này.')];
+    return [head(null, txs, 'tất cả các năm'),
+      periods(byYear(txs), 'Từng năm', (b) => `Năm ${b.key}`, (b) => reportGo({ scope: 'nam', year: +b.key }))];
+  }
+  const txs = mine(await monthTransactions());
+  const byDay = new Map();
+  for (const t of txs) (byDay.get(t.date) || byDay.set(t.date, []).get(t.date)).push(t);
+  const days = [...byDay].sort((a, b) => (a[0] < b[0] ? 1 : -1)); // ngày mới nhất ở trên
+  return [head(monthNav(), txs, monthLabel(state.month).toLowerCase()),
+    txs.length ? null : h('div', { class: 'card muted' }, 'Tháng này không có giao dịch của hạng mục này.'),
+    days.map(([date, list]) => h('div', { class: 'card' },
+      h('div', { class: 'row' },
+        h('h2', { class: 'grow', style: { margin: 0 } }, `Ngày ${dayLabel(date)}`),
+        h('strong', { class: type }, `${sign}${fmt(sum(list, type))}`)),
+      list.sort((a, b) => b.createdAt - a.createdAt).map(txRow)))];
 }
 
 // ---------- Tab Cài đặt ----------
@@ -538,6 +633,7 @@ async function importBackup() {
   if (!ok) return;
   await db.replaceAll(v.data);
   await markBackedUp(); // dữ liệu vừa lấy từ file nên file đó chính là bản backup
+  Object.assign(state.report, { cat: null, stack: [], pick: null });
   await loadCats();
   state.form = blankForm();
   toast('Đã nhập backup');
@@ -569,6 +665,7 @@ async function importMoneyNote() {
   await bumpChanges(plan.transactions.length);
   // Form có thể đang sửa một giao dịch MoneyNote vừa bị thay; bỏ nó để không ghi lại bản cũ.
   state.form = blankForm();
+  Object.assign(state.report, { cat: null, stack: [], pick: null });
   await loadCats();
   toast(`Đã nhập ${fmt(plan.transactions.length)} giao dịch`);
   render();
