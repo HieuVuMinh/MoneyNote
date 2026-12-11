@@ -106,3 +106,23 @@ dialog .btn-row { flex-wrap: wrap; }
   background: rgba(20, 20, 20, .92); color: #fff; padding: 9px 16px; border-radius: 20px; font-size: 14px; opacity: 0;
   pointer-events: none; transition: opacity .2s; z-index: 20; max-width: 90vw; text-align: center; }
 #toast.show { opacity: 1; }
+
+/* Biểu đồ cột của báo cáo năm và báo cáo tất cả các năm */
+.chart { margin-top: 12px; overflow-x: auto; }
+.plot { position: relative; height: 190px; margin-left: 40px; }
+.tick { position: absolute; left: 0; right: 0; border-top: 1px solid var(--line); }
+.tick span { position: absolute; right: 100%; margin-right: 6px; transform: translateY(-50%); font-size: 10px; color: var(--muted); white-space: nowrap; }
+.cols { position: absolute; inset: 0; display: flex; align-items: stretch; }
+.col { flex: 1; min-width: 0; display: flex; align-items: flex-end; justify-content: center; gap: 1px; padding: 0 2px; border-radius: 6px 6px 0 0; }
+.col.on { background: var(--line); }
+.col i { display: block; flex: 1; max-width: 22px; border-radius: 3px 3px 0 0; }
+.col i.thu, .legend i.thu { background: var(--thu); }
+.col i.chi, .legend i.chi { background: var(--chi); }
+.xl { display: flex; margin: 4px 0 0 40px; }
+.xl span { flex: 1; min-width: 0; text-align: center; font-size: 10px; color: var(--muted); }
+.xl span.on { color: var(--text); font-weight: 700; }
+.legend { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); }
+.legend i { width: 9px; height: 9px; border-radius: 2px; margin-left: 6px; }
+.picked { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.item .amt + .amt { min-width: 96px; text-align: right; }
+.totals.two { grid-template-columns: 1fr 1fr; }

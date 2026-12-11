@@ -33,7 +33,8 @@ export function compact(n) {
   // Ngưỡng lùi nửa đơn vị làm tròn để 999.500 ra "1tr" chứ không phải "1000k".
   if (n >= 999.95e6) return trim(n / 1e9) + 'tỷ';
   if (n >= 999.5e3) return trim(n / 1e6) + 'tr';
-  if (n >= 1e3) return Math.round(n / 1e3) + 'k';
+  if (n >= 1e4) return Math.round(n / 1e3) + 'k';
+  if (n >= 1e3) return trim(n / 1e3) + 'k'; // 1.500 ra "1,5k", không làm tròn thành "2k"
   return String(n);
 }
 const trim = (x) => (Math.round(x * 10) / 10).toString().replace('.', ',');

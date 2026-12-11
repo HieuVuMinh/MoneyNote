@@ -1,7 +1,7 @@
 // Service worker: cache toàn bộ file để chạy offline.
 // VERSION là mã băm nội dung các file trong ASSETS. Sau khi sửa bất kỳ file nào, chạy `npm run stamp`
 // để cập nhật; `npm test` sẽ báo đỏ nếu quên. Nhờ vậy sw.js luôn đổi khi app đổi và điện thoại nhận bản mới.
-const VERSION = '431da32c';
+const VERSION = '094d3751';
 const CACHE = `so-thu-chi-v${VERSION}`;
 const ASSETS = [
   './',
@@ -12,6 +12,7 @@ const ASSETS = [
   './js/backup.js',
   './js/db.js',
   './js/moneynote.js',
+  './js/report.js',
   './js/util.js',
   './icons/icon-180.png',
   './icons/icon-192.png',

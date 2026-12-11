@@ -2,6 +2,7 @@ import { h, today, monthOf, shiftMonth, daysInMonth, fmt, compact, uid, pad, isV
 import { db, DEFAULT_WALLET } from './db.js';
 import { parseMoneyNote, planImport, SOURCE } from './moneynote.js';
 import { buildBackup, validateBackup } from './backup.js';
+import { byMonth, byYear, average, axis, hasMoney } from './report.js';
 
 const main = document.getElementById('main');
 const bannersEl = document.getElementById('banners');
@@ -19,6 +20,8 @@ const state = {
   hideInstallHint: false,
   saving: false,
   openedOn: today(),
+  // scope: 'thang' | 'nam' | 'tatca'; pick: cột đang chọn trên biểu đồ (key của cột) hoặc null
+  report: { scope: 'thang', year: +today().slice(0, 4), pick: null },
 };
 
 const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
@@ -305,9 +308,98 @@ function breakdown(txs, type, title) {
     }));
 }
 
+function reportScope() {
+  const r = state.report;
+  const item = (scope, label) => h('button', { class: r.scope === scope ? 'on' : '', onclick: () => {
+    if (scope === 'nam' && r.scope === 'thang') r.year = +state.month.slice(0, 4); // xem tiếp đúng năm của tháng đang mở
+    r.scope = scope; r.pick = null; render();
+  } }, label);
+  return h('div', { class: 'seg', style: { marginBottom: '12px' } }, item('thang', 'Tháng'), item('nam', 'Năm'), item('tatca', 'Tất cả'));
+}
+
+function yearNav() {
+  const r = state.report;
+  const go = (delta) => { r.year += delta; r.pick = null; render(); };
+  return h('div', { class: 'month-nav' },
+    h('button', { 'aria-label': 'Năm trước', onclick: () => go(-1) }, '‹'),
+    h('strong', null, `Năm ${r.year}`),
+    h('button', { 'aria-label': 'Năm sau', onclick: () => go(1) }, '›'));
+}
+
+// Biểu đồ cột đôi: mỗi kỳ một cột thu và một cột chi cạnh nhau, chạm vào kỳ để xem riêng kỳ đó.
+function chart(buckets, picked) {
+  const { max, ticks } = axis(Math.max(...buckets.map((b) => Math.max(b.thu, b.chi))));
+  const bar = (b, type) => h('i', { class: type, style: { height: `${(b[type] / max) * 100}%`, minHeight: b[type] > 0 ? '2px' : '0' } });
+  // Hơn 12 cột (nhiều năm) thì giữ bề rộng tối thiểu cho mỗi cột và cho vuốt ngang.
+  const wide = buckets.length > 12 ? { minWidth: `${buckets.length * 28 + 40}px` } : null;
+  return h('div', { class: 'chart' }, h('div', { style: wide },
+    h('div', { class: 'plot' },
+      ticks.map((v) => h('div', { class: 'tick', style: { bottom: `${(v / max) * 100}%` } }, h('span', null, compact(v)))),
+      h('div', { class: 'cols' }, buckets.map((b) => h('button', {
+        class: `col${b.key === picked ? ' on' : ''}`,
+        'aria-label': `${b.label}: thu ${fmt(b.thu)}, chi ${fmt(b.chi)}`,
+        onclick: () => { state.report.pick = b.key === picked ? null : b.key; render(); },
+      }, bar(b, 'thu'), bar(b, 'chi'))))),
+    h('div', { class: 'xl' }, buckets.map((b) => h('span', { class: b.key === picked ? 'on' : '' }, b.label)))));
+}
+
+// Phần chung của báo cáo năm và báo cáo tất cả các năm.
+// unit: tên một cột ('tháng' | 'năm'); full(b): tên đầy đủ của cột; drill(b): mở báo cáo chi tiết của cột.
+function periodReport(txs, buckets, { unit, full, drill, empty }) {
+  if (!txs.length) return [h('div', { class: 'card muted' }, empty)];
+  const r = state.report;
+  const picked = buckets.find((b) => b.key === r.pick && hasMoney(b)) || null;
+  const shown = picked ? txs.filter((t) => t.date.startsWith(picked.key)) : txs;
+  const used = buckets.filter(hasMoney);
+  return [
+    totalsCard(txs),
+    h('div', { class: 'card' },
+      h('div', { class: 'row' },
+        h('h2', { class: 'grow', style: { margin: 0 } }, `Thu và chi theo ${unit}`),
+        h('span', { class: 'legend' }, h('i', { class: 'thu' }), 'Thu', h('i', { class: 'chi' }), 'Chi')),
+      chart(buckets, picked?.key),
+      picked
+        ? h('div', { class: 'row picked' },
+          h('span', { class: 'grow' }, h('strong', null, full(picked)), h('div', { class: 'muted' },
+            h('span', { class: 'thu' }, `+${fmt(picked.thu)}`), ' · ', h('span', { class: 'chi' }, `−${fmt(picked.chi)}`))),
+          h('button', { class: 'btn small ghost', onclick: () => drill(picked) }, 'Xem chi tiết'),
+          h('button', { class: 'btn small ghost', 'aria-label': 'Bỏ chọn', onclick: () => { r.pick = null; render(); } }, '✕'))
+        : h('p', { class: 'muted', style: { margin: '8px 0 0' } }, `Chạm vào một cột để xem riêng ${unit} đó.`)),
+    used.length > 1 && h('div', { class: 'card totals two' },
+      h('div', null, `Thu trung bình mỗi ${unit}`, h('strong', { class: 'thu' }, fmt(average(buckets, 'thu')))),
+      h('div', null, `Chi trung bình mỗi ${unit}`, h('strong', { class: 'chi' }, fmt(average(buckets, 'chi'))))),
+    breakdown(shown, 'chi', picked ? `Chi theo hạng mục · ${full(picked)}` : 'Chi theo hạng mục'),
+    breakdown(shown, 'thu', picked ? `Thu theo hạng mục · ${full(picked)}` : 'Thu theo hạng mục'),
+    h('div', { class: 'card' },
+      h('h2', null, `Từng ${unit}`),
+      used.map((b) => h('button', { class: 'item', onclick: () => drill(b) },
+        h('span', { class: 'grow' }, full(b)),
+        h('span', { class: 'amt thu' }, `+${fmt(b.thu)}`),
+        h('span', { class: 'amt chi' }, `−${fmt(b.chi)}`)))),
+  ];
+}
+
 async function viewBaoCao() {
+  const r = state.report;
+  if (r.scope === 'nam') {
+    const txs = await db.transactionsBetween(`${r.year}-01-01`, `${r.year}-12-31`);
+    return [reportScope(), yearNav(), ...periodReport(txs, byMonth(txs, r.year), {
+      unit: 'tháng', empty: 'Năm này chưa có giao dịch.',
+      full: (b) => monthLabel(b.key),
+      drill: (b) => { state.month = b.key; state.day = `${b.key}-01`; r.scope = 'thang'; r.pick = null; render(); },
+    })];
+  }
+  if (r.scope === 'tatca') {
+    const txs = await db.allTransactions();
+    return [reportScope(), ...periodReport(txs, byYear(txs), {
+      unit: 'năm', empty: 'Chưa có giao dịch nào.',
+      full: (b) => `Năm ${b.key}`,
+      drill: (b) => { r.year = +b.key; r.scope = 'nam'; r.pick = null; render(); },
+    })];
+  }
   const txs = await monthTransactions();
   return [
+    reportScope(),
     monthNav(),
     totalsCard(txs),
     txs.length ? null : h('div', { class: 'card muted' }, 'Tháng này chưa có giao dịch.'),
