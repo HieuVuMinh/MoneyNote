@@ -1,0 +1,109 @@
+// Lớp lưu trữ trên IndexedDB. Mỗi thao tác là một transaction; không await giữa chừng
+// để transaction không tự đóng trên Safari.
+
+const NAME = 'so-thu-chi-db';
+const VERSION = 1;
+export const DEFAULT_WALLET = 'default';
+
+const DEFAULT_CATEGORIES = [
+  ['chi', 'Ăn uống', '🍜', '#ff8700'], ['chi', 'Chi tiêu hàng ngày', '🛒', '#00b547'],
+  ['chi', 'Đi lại', '⛽', '#a9673c'], ['chi', 'Nhà cửa', '🏠', '#ffa400'],
+  ['chi', 'Điện nước, liên lạc', '📱', '#696969'], ['chi', 'Sức khoẻ', '💊', '#61e396'],
+  ['chi', 'Gym', '🏋️', '#e0b400'], ['chi', 'Giải trí', '🎬', '#00a0f5'],
+  ['chi', 'Mua sắm', '🛍️', '#f264ff'], ['chi', 'Giáo dục', '📚', '#ff4950'],
+  ['chi', 'Khác', '📦', '#888888'],
+  ['thu', 'Lương', '💰', '#4eb46a'], ['thu', 'Thưởng', '🎁', '#ff2e00'],
+  ['thu', 'Thu nhập phụ', '💼', '#00c7ff'], ['thu', 'Khác', '🪙', '#888888'],
+];
+
+let opening;
+function open() {
+  opening ??= new Promise((resolve, reject) => {
+    const req = indexedDB.open(NAME, VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      const tx = db.createObjectStore('transactions', { keyPath: 'id' });
+      tx.createIndex('date', 'date');
+      tx.createIndex('source', 'source');
+      db.createObjectStore('categories', { keyPath: 'id' });
+      db.createObjectStore('wallets', { keyPath: 'id' });
+      db.createObjectStore('settings', { keyPath: 'key' });
+      // Dữ liệu ban đầu ghi ngay trong transaction nâng version.
+      const t = req.transaction;
+      DEFAULT_CATEGORIES.forEach(([type, name, icon, color], i) =>
+        t.objectStore('categories').put({ id: `d-${i + 1}`, name, type, icon, color, order: i + 1, hidden: false }));
+      t.objectStore('wallets').put({ id: DEFAULT_WALLET, name: 'Ví chính', initialBalance: 0 });
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      // iOS có thể đóng kết nối khi app nằm nền; bỏ kết nối cũ để lần gọi sau mở lại.
+      db.onclose = db.onversionchange = () => { db.close(); opening = undefined; };
+      resolve(db);
+    };
+    req.onerror = () => { opening = undefined; reject(req.error); };
+  });
+  return opening;
+}
+
+// Chạy fn(stores) trong một transaction; fn phát các request đồng bộ và trả về hàm lấy kết quả.
+async function run(names, mode, fn) {
+  const db = await open();
+  return new Promise((resolve, reject) => {
+    let t;
+    try { t = db.transaction(names, mode); } catch (e) { opening = undefined; reject(e); return; }
+    const failed = () => reject(t.error || new Error('Không lưu được. Máy có thể đã hết dung lượng.'));
+    const stores = Object.fromEntries(names.map((n) => [n, t.objectStore(n)]));
+    let result;
+    try { result = fn(stores); } catch (e) { t.abort(); reject(e); return; }
+    t.oncomplete = () => resolve(typeof result === 'function' ? result() : result);
+    t.onerror = failed;
+    t.onabort = failed;
+  });
+}
+
+const all = (store, query, index) => {
+  const r = (index ? store.index(index) : store).getAll(query);
+  return () => r.result;
+};
+
+export const db = {
+  transactionsBetween: (from, to) =>
+    run(['transactions'], 'readonly', (s) => all(s.transactions, IDBKeyRange.bound(from, to), 'date')),
+  allTransactions: () => run(['transactions'], 'readonly', (s) => all(s.transactions)),
+  countTransactions: () => run(['transactions'], 'readonly', (s) => { const r = s.transactions.count(); return () => r.result; }),
+  countBySource: (source) =>
+    run(['transactions'], 'readonly', (s) => { const r = s.transactions.index('source').count(source); return () => r.result; }),
+  putTransaction: (tx) => run(['transactions'], 'readwrite', (s) => { s.transactions.put(tx); }),
+  deleteTransaction: (id) => run(['transactions'], 'readwrite', (s) => { s.transactions.delete(id); }),
+
+  categories: async () => (await run(['categories'], 'readonly', (s) => all(s.categories))).sort((a, b) => a.order - b.order),
+  putCategory: (c) => run(['categories'], 'readwrite', (s) => { s.categories.put(c); }),
+  wallets: () => run(['wallets'], 'readonly', (s) => all(s.wallets)),
+
+  getSetting: (key) => run(['settings'], 'readonly', (s) => { const r = s.settings.get(key); return () => r.result?.value; }),
+  setSetting: (key, value) => run(['settings'], 'readwrite', (s) => { s.settings.put({ key, value }); }),
+
+  exportAll: () => run(['transactions', 'categories', 'wallets'], 'readonly', (s) => {
+    const [t, c, w] = [all(s.transactions), all(s.categories), all(s.wallets)];
+    return () => ({ transactions: t(), categories: c(), wallets: w() });
+  }),
+
+  // Thay toàn bộ dữ liệu bằng nội dung backup, trong một transaction: hỏng giữa chừng thì dữ liệu cũ còn nguyên.
+  replaceAll: (data) => run(['transactions', 'categories', 'wallets'], 'readwrite', (s) => {
+    for (const name of ['transactions', 'categories', 'wallets']) {
+      s[name].clear();
+      data[name].forEach((row) => s[name].put(row));
+    }
+  }),
+
+  // Xoá mọi giao dịch của một nguồn rồi ghi lô mới, cùng một transaction.
+  replaceSource: (source, categories, transactions) => run(['transactions', 'categories'], 'readwrite', (s) => {
+    const cursor = s.transactions.index('source').openKeyCursor(IDBKeyRange.only(source));
+    cursor.onsuccess = () => {
+      const c = cursor.result;
+      if (c) { s.transactions.delete(c.primaryKey); c.continue(); return; }
+      categories.forEach((row) => s.categories.put(row));
+      transactions.forEach((row) => s.transactions.put(row));
+    };
+  }),
+};

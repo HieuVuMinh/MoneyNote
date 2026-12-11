@@ -1,0 +1,9 @@
+{
+  "name": "so-thu-chi",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "stamp": "node tools/stamp.mjs"
+  }
+}

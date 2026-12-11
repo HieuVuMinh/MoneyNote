@@ -1,0 +1,542 @@
+import { h, today, monthOf, shiftMonth, daysInMonth, fmt, compact, uid, pad, isValidDate } from './util.js';
+import { db, DEFAULT_WALLET } from './db.js';
+import { parseMoneyNote, planImport, SOURCE } from './moneynote.js';
+import { buildBackup, validateBackup } from './backup.js';
+
+const main = document.getElementById('main');
+const bannersEl = document.getElementById('banners');
+const tabsEl = document.getElementById('tabs');
+const toastEl = document.getElementById('toast');
+
+const blankForm = (type = 'chi', date = today()) => ({ id: null, type, amount: '', categoryId: null, date, note: '' });
+const state = {
+  tab: 'nhap',
+  month: monthOf(today()),
+  day: today(),
+  form: blankForm(),
+  cats: [],
+  updateReady: false,
+  hideInstallHint: false,
+  saving: false,
+  openedOn: today(),
+};
+
+const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const catById = (id) => state.cats.find((c) => c.id === id);
+const sum = (list, type) => list.filter((t) => t.type === type).reduce((a, t) => a + t.amount, 0);
+const monthLabel = (m) => `Tháng ${+m.slice(5)}/${m.slice(0, 4)}`;
+const dayLabel = (d) => `${+d.slice(8)}/${+d.slice(5, 7)}/${d.slice(0, 4)}`;
+
+// ---------- Thông báo và hộp thoại ----------
+
+let toastTimer;
+function toast(msg) {
+  toastEl.textContent = msg;
+  // Hộp thoại modal nằm ở lớp trên cùng, nên toast phải vào trong hộp thoại mới thấy được.
+  (document.querySelector('dialog[open]') || document.body).append(toastEl);
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2400);
+}
+
+// Mở hộp thoại; build(close) trả về nội dung, close(giá_trị) đóng và trả giá trị cho bên gọi.
+function modal(build) {
+  return new Promise((resolve) => {
+    const dlg = h('dialog');
+    let done = false;
+    const close = (value) => { if (done) return; done = true; dlg.close(); dlg.remove(); resolve(value); };
+    dlg.addEventListener('cancel', (e) => { e.preventDefault(); close(null); });
+    dlg.append(...[build(close)].flat().filter(Boolean));
+    document.body.append(dlg);
+    dlg.showModal();
+  });
+}
+
+const confirmBox = (title, text, okLabel, danger = false) => modal((close) => [
+  h('h3', null, title),
+  h('p', null, text),
+  h('div', { class: 'btn-row' },
+    h('button', { class: 'btn ghost', onclick: () => close(false) }, 'Huỷ'),
+    h('button', { class: `btn${danger ? ' danger' : ''}`, onclick: () => close(true) }, okLabel)),
+]);
+
+const alertBox = (title, text) => modal((close) => [
+  h('h3', null, title), h('p', null, text),
+  h('div', { class: 'btn-row' }, h('button', { class: 'btn', onclick: () => close(true) }, 'Đóng')),
+]);
+
+function pickFile() {
+  return new Promise((resolve) => {
+    // Không đặt accept: iOS hay làm mờ file .json và .csv khi lọc theo kiểu.
+    const input = h('input', { type: 'file', style: { display: 'none' } });
+    input.addEventListener('cancel', () => { input.remove(); resolve(null); });
+    input.addEventListener('change', async () => {
+      const file = input.files[0];
+      input.remove();
+      if (!file) { resolve(null); return; }
+      if (file.size > MAX_FILE_BYTES) { await alertBox('File quá lớn', 'File lớn hơn 20 MB nên không phải file của app này.'); resolve(null); return; }
+      resolve({ name: file.name, text: await file.text() });
+    });
+    document.body.append(input);
+    input.click();
+  });
+}
+
+const MAX_FILE_BYTES = 20 * 1024 * 1024;
+
+// Đếm số lần ghi từ lần backup trước, để nhắc backup đúng cả khi sửa hoặc thêm rồi xoá.
+async function bumpChanges(n = 1) { await db.setSetting('changes', ((await db.getSetting('changes')) || 0) + n); }
+async function markBackedUp() { await db.setSetting('backup', { at: Date.now() }); await db.setSetting('changes', 0); }
+
+async function guard(fn) {
+  try { await fn(); } catch (e) { console.error(e); await alertBox('Có lỗi', e?.message || String(e)); }
+}
+
+// ---------- Khung ----------
+
+let renderSeq = 0;
+async function render() {
+  const seq = ++renderSeq;
+  for (const b of tabsEl.querySelectorAll('button')) b.classList.toggle('on', b.dataset.tab === state.tab);
+  let view;
+  try { view = await VIEWS[state.tab](); } catch (e) {
+    console.error(e);
+    view = h('div', { class: 'card' }, h('h2', null, 'Không đọc được dữ liệu'), h('p', { class: 'muted' }, e?.message || String(e)),
+      h('button', { class: 'btn', onclick: () => location.reload() }, 'Tải lại app'));
+  }
+  if (seq !== renderSeq) return;
+  main.replaceChildren(...[view].flat().filter(Boolean));
+  renderBanners();
+}
+
+let bannerSeq = 0;
+async function renderBanners() {
+  const seq = ++bannerSeq;
+  const out = [];
+  if (state.updateReady) {
+    out.push(h('div', { class: 'banner' }, h('span', null, 'Đã có bản mới của app.'),
+      h('button', { onclick: applyUpdate }, 'Cập nhật')));
+  }
+  if (!isStandalone() && !state.hideInstallHint) {
+    out.push(h('div', { class: 'banner' },
+      h('span', null, 'Hãy thêm app vào MH chính (Chia sẻ → Thêm vào MH chính) trước khi nhập dữ liệu. Dữ liệu nhập ở tab Safari không sang app đã cài.'),
+      h('button', { onclick: () => { state.hideInstallHint = true; renderBanners(); } }, 'Ẩn')));
+  }
+  const [count, backup, changes] = await Promise.all([db.countTransactions(), db.getSetting('backup'), db.getSetting('changes')]);
+  if (seq !== bannerSeq) return;
+  if (count > 0) {
+    const days = backup ? Math.floor((Date.now() - backup.at) / 864e5) : null;
+    const fresh = changes || 0;
+    if (!backup || days >= 7 || fresh > 30) {
+      const why = !backup ? 'Chưa backup lần nào.' : days >= 7 ? `Đã ${days} ngày chưa backup.` : `Có ${fresh} giao dịch thay đổi từ lần backup trước.`;
+      out.push(h('div', { class: 'banner' }, h('span', null, why),
+        h('button', { onclick: () => guard(exportBackup) }, 'Backup')));
+    }
+  }
+  bannersEl.replaceChildren(...out);
+}
+
+tabsEl.addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-tab]');
+  if (!b) return;
+  state.tab = b.dataset.tab;
+  render();
+});
+
+// ---------- Tab Nhập ----------
+
+function viewNhap() {
+  const f = state.form;
+  const editing = !!f.id;
+  const cats = state.cats.filter((c) => c.type === f.type && (!c.hidden || c.id === f.categoryId));
+  const amount = Number(f.amount || 0);
+  const canSave = !!f.categoryId && (amount > 0 || editing);
+
+  const key = (label, fn) => h('button', { onclick: () => { fn(); render(); } }, label);
+  const digit = (d) => key(d, () => { const next = (f.amount + d).replace(/^0+/, ''); if (next.length <= 12) f.amount = next; });
+
+  return h('div', { class: 'card' },
+    editing && h('h2', null, 'Sửa giao dịch'),
+    h('div', { class: 'seg' }, ['chi', 'thu'].map((t) =>
+      h('button', { class: f.type === t ? 'on' : '', onclick: () => { if (f.type !== t) { f.type = t; f.categoryId = null; render(); } } },
+        t === 'chi' ? 'Chi' : 'Thu'))),
+    h('div', { class: `amount ${f.type}` }, `${fmt(amount)} ₫`),
+    h('div', { class: 'field' },
+      h('input', { type: 'date', value: f.date, onchange: (e) => { if (isValidDate(e.target.value)) f.date = e.target.value; else e.target.value = f.date; } }),
+      h('input', { type: 'text', placeholder: 'Ghi chú', maxlength: 100, value: f.note, autocomplete: 'off', oninput: (e) => { f.note = e.target.value; } })),
+    h('div', { class: 'cats' }, cats.map((c) =>
+      h('button', { class: `cat${c.id === f.categoryId ? ' on' : ''}`, onclick: () => { f.categoryId = c.id; render(); } },
+        h('span', { class: 'e' }, c.icon), h('span', null, c.name)))),
+    h('div', { class: 'keys' },
+      ['1', '2', '3', '4', '5', '6', '7', '8', '9'].map(digit),
+      digit('000'), digit('0'), key('⌫', () => { f.amount = f.amount.slice(0, -1); })),
+    h('div', { class: 'btn-row' },
+      editing && h('button', { class: 'btn ghost', onclick: () => { state.form = blankForm(); state.tab = 'lich'; render(); } }, 'Huỷ'),
+      editing && h('button', { class: 'btn danger', onclick: () => guard(removeForm) }, 'Xoá'),
+      h('button', { class: 'btn', disabled: !canSave, onclick: () => guard(saveForm) }, editing ? 'Lưu thay đổi' : 'Lưu')));
+}
+
+async function saveForm() {
+  if (state.saving) return; // chạm hai lần liên tiếp không được tạo hai giao dịch
+  state.saving = true;
+  try { await doSave(); } finally { state.saving = false; }
+}
+
+async function doSave() {
+  const f = state.form;
+  const editing = !!f.id;
+  const tx = {
+    id: f.id || uid(),
+    type: f.type,
+    amount: Number(f.amount || 0),
+    categoryId: f.categoryId,
+    walletId: f.walletId || DEFAULT_WALLET,
+    date: f.date,
+    note: f.note.trim(),
+    createdAt: f.createdAt || Date.now(),
+  };
+  if (f.source) tx.source = f.source;
+  await db.putTransaction(tx);
+  await bumpChanges();
+  toast(editing ? 'Đã lưu thay đổi' : 'Đã lưu');
+  // Giữ ngày đang chọn để nhập liền nhiều khoản cho cùng một ngày.
+  state.form = blankForm(f.type, editing ? today() : f.date);
+  if (editing) { state.tab = 'lich'; state.month = monthOf(tx.date); state.day = tx.date; }
+  render();
+}
+
+async function removeForm() {
+  if (!await confirmBox('Xoá giao dịch?', 'Giao dịch này sẽ bị xoá hẳn.', 'Xoá', true)) return;
+  await db.deleteTransaction(state.form.id);
+  await bumpChanges();
+  toast('Đã xoá');
+  state.form = blankForm();
+  state.tab = 'lich';
+  render();
+}
+
+// ---------- Tab Lịch ----------
+
+function monthNav() {
+  const go = (delta) => {
+    state.month = shiftMonth(state.month, delta);
+    state.day = state.month === monthOf(today()) ? today() : `${state.month}-01`;
+    render();
+  };
+  return h('div', { class: 'month-nav' },
+    h('button', { 'aria-label': 'Tháng trước', onclick: () => go(-1) }, '‹'),
+    h('strong', null, monthLabel(state.month)),
+    h('button', { 'aria-label': 'Tháng sau', onclick: () => go(1) }, '›'));
+}
+
+const monthTransactions = () => db.transactionsBetween(`${state.month}-01`, `${state.month}-31`);
+
+function totalsCard(txs) {
+  const thu = sum(txs, 'thu');
+  const chi = sum(txs, 'chi');
+  return h('div', { class: 'card totals' },
+    h('div', null, 'Thu', h('strong', { class: 'thu' }, fmt(thu))),
+    h('div', null, 'Chi', h('strong', { class: 'chi' }, fmt(chi))),
+    h('div', null, 'Còn lại', h('strong', null, fmt(thu - chi))));
+}
+
+function txRow(t) {
+  const c = catById(t.categoryId);
+  return h('button', { class: 'item', onclick: () => { state.form = { ...t, amount: String(t.amount) }; state.tab = 'nhap'; render(); } },
+    h('span', { class: 'e' }, c?.icon || '❔'),
+    h('span', { class: 'grow' },
+      h('div', { class: 'ellipsis' }, c?.name || 'Hạng mục đã mất'),
+      t.note && h('div', { class: 'muted ellipsis' }, t.note)),
+    h('span', { class: `amt ${t.type}` }, `${t.type === 'chi' ? '−' : '+'}${fmt(t.amount)}`));
+}
+
+async function viewLich() {
+  const txs = await monthTransactions();
+  const byDay = new Map();
+  for (const t of txs) (byDay.get(t.date) || byDay.set(t.date, []).get(t.date)).push(t);
+  const [y, m] = state.month.split('-').map(Number);
+  const offset = (new Date(y, m - 1, 1).getDay() + 6) % 7; // tuần bắt đầu từ thứ Hai
+  const cells = [];
+  for (let i = 0; i < offset; i++) cells.push(h('div'));
+  for (let d = 1; d <= daysInMonth(state.month); d++) {
+    const date = `${state.month}-${pad(d)}`;
+    const list = byDay.get(date) || [];
+    const [thu, chi] = [sum(list, 'thu'), sum(list, 'chi')];
+    cells.push(h('button', { class: `day${date === today() ? ' today' : ''}${date === state.day ? ' on' : ''}`, onclick: () => { state.day = date; render(); } },
+      h('b', null, d),
+      thu > 0 && h('span', { class: 'thu' }, compact(thu)),
+      chi > 0 && h('span', { class: 'chi' }, compact(chi))));
+  }
+  const dayList = (byDay.get(state.day) || []).sort((a, b) => b.createdAt - a.createdAt);
+  return [
+    monthNav(),
+    totalsCard(txs),
+    h('div', { class: 'card' },
+      h('div', { class: 'cal' }, ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'].map((w) => h('div', { class: 'wd' }, w)), cells)),
+    h('div', { class: 'card' },
+      h('div', { class: 'row' },
+        h('h2', { class: 'grow', style: { margin: 0 } }, `Ngày ${dayLabel(state.day)}`),
+        h('button', { class: 'btn small ghost', onclick: () => { state.form = blankForm('chi', state.day); state.tab = 'nhap'; render(); } }, '+ Thêm')),
+      dayList.length ? dayList.map(txRow) : h('p', { class: 'muted' }, 'Chưa có giao dịch.')),
+  ];
+}
+
+// ---------- Tab Báo cáo ----------
+
+function breakdown(txs, type, title) {
+  const total = sum(txs, type);
+  if (!total) return null;
+  const by = new Map();
+  for (const t of txs) if (t.type === type) by.set(t.categoryId, (by.get(t.categoryId) || 0) + t.amount);
+  const rows = [...by].sort((a, b) => b[1] - a[1]);
+  return h('div', { class: 'card' },
+    h('h2', null, title),
+    rows.map(([id, amount]) => {
+      const c = catById(id);
+      const pct = Math.round((amount / total) * 1000) / 10;
+      return h('div', { class: 'item' },
+        h('span', { class: 'e' }, c?.icon || '❔'),
+        h('span', { class: 'grow' },
+          h('div', { class: 'row' },
+            h('span', { class: 'grow ellipsis' }, c?.name || 'Hạng mục đã mất'),
+            h('span', { class: 'muted' }, `${String(pct).replace('.', ',')}%`),
+            h('span', { class: 'amt' }, fmt(amount))),
+          h('div', { class: 'bar' }, h('i', { style: { width: `${pct}%`, background: c?.color || '#888888' } }))));
+    }));
+}
+
+async function viewBaoCao() {
+  const txs = await monthTransactions();
+  return [
+    monthNav(),
+    totalsCard(txs),
+    txs.length ? null : h('div', { class: 'card muted' }, 'Tháng này chưa có giao dịch.'),
+    breakdown(txs, 'chi', 'Chi theo hạng mục'),
+    breakdown(txs, 'thu', 'Thu theo hạng mục'),
+  ];
+}
+
+// ---------- Tab Cài đặt ----------
+
+async function appVersion() {
+  if (!('caches' in window)) return 'không có cache';
+  const name = (await caches.keys()).find((k) => k.startsWith('so-thu-chi-v'));
+  return name ? name.replace('so-thu-chi-v', '') : 'chưa cài offline';
+}
+
+async function viewCaiDat() {
+  const [count, backup, version, persisted, mnCount] = await Promise.all([
+    db.countTransactions(), db.getSetting('backup'), appVersion(),
+    navigator.storage?.persisted?.() ?? false, db.countBySource(SOURCE),
+  ]);
+  const kv = (k, v) => h('div', { class: 'kv' }, h('span', null, k), h('span', null, v));
+  const catRow = (c) => h('div', { class: 'item' },
+    h('span', { class: 'e' }, c.icon),
+    h('span', { class: 'grow ellipsis', style: { opacity: c.hidden ? 0.45 : 1 } }, c.name, h('span', { class: 'muted' }, c.type === 'thu' ? '  · thu' : '')),
+    h('button', { class: 'btn small ghost', onclick: () => guard(() => editCategory(c)) }, 'Sửa'),
+    h('button', { class: 'btn small ghost', onclick: () => guard(async () => { await db.putCategory({ ...c, hidden: !c.hidden }); await loadCats(); render(); }) }, c.hidden ? 'Hiện' : 'Ẩn'));
+
+  return [
+    h('div', { class: 'card' },
+      h('h2', null, 'Backup'),
+      kv('Số giao dịch', fmt(count)),
+      kv('Backup gần nhất', backup ? new Date(backup.at).toLocaleString('vi-VN') : 'chưa có'),
+      h('div', { class: 'btn-row' },
+        h('button', { class: 'btn', onclick: () => guard(exportBackup) }, 'Xuất backup'),
+        h('button', { class: 'btn ghost', onclick: () => guard(importBackup) }, 'Nhập backup')),
+      h('p', { class: 'muted' }, 'Dữ liệu chỉ nằm trong máy này. Xoá icon app khỏi màn hình chính là mất dữ liệu, hãy xuất backup trước.')),
+    h('div', { class: 'card' },
+      h('h2', null, 'Nhập từ MoneyNote'),
+      h('p', { class: 'muted' }, mnCount
+        ? `Đang có ${fmt(mnCount)} giao dịch nhập từ MoneyNote. Nhập lại sẽ thay toàn bộ số này.`
+        : 'Chọn file CSV xuất từ app MoneyNote. App cho xem trước rồi mới ghi.'),
+      h('button', { class: 'btn ghost', style: { width: '100%' }, onclick: () => guard(importMoneyNote) }, 'Chọn file MoneyNote')),
+    h('div', { class: 'card' },
+      h('div', { class: 'row' },
+        h('h2', { class: 'grow', style: { margin: 0 } }, 'Hạng mục'),
+        h('button', { class: 'btn small ghost', onclick: () => guard(() => editCategory(null)) }, '+ Thêm')),
+      state.cats.map(catRow)),
+    h('div', { class: 'card' },
+      h('h2', null, 'Tình trạng app'),
+      kv('Phiên bản', version),
+      kv('Chạy từ màn hình chính', isStandalone() ? 'có' : 'không'),
+      kv('Lưu bền (không bị dọn khi máy đầy)', persisted ? 'có' : 'chưa được cấp'),
+      h('button', { class: 'btn ghost', style: { width: '100%', marginTop: '8px' }, onclick: () => guard(checkUpdate) }, 'Kiểm tra cập nhật')),
+  ];
+}
+
+async function loadCats() { state.cats = await db.categories(); }
+
+async function editCategory(cat) {
+  const name = h('input', { type: 'text', maxlength: 30, value: cat?.name || '' });
+  const icon = h('input', { type: 'text', maxlength: 8, value: cat?.icon || '🏷️' });
+  const type = h('select', null, h('option', { value: 'chi' }, 'Chi'), h('option', { value: 'thu' }, 'Thu'));
+  type.value = cat?.type || 'chi';
+  const ok = await modal((close) => [
+    h('h3', null, cat ? 'Sửa hạng mục' : 'Thêm hạng mục'),
+    h('label', null, 'Tên', name),
+    h('label', null, 'Biểu tượng (emoji)', icon),
+    !cat && h('label', null, 'Loại', type),
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn ghost', onclick: () => close(false) }, 'Huỷ'),
+      h('button', { class: 'btn', onclick: () => close(true) }, 'Lưu')),
+  ]);
+  if (!ok) return;
+  const cleanName = name.value.trim();
+  if (!cleanName) { toast('Tên không được trống'); return; }
+  const order = state.cats.reduce((m, c) => Math.max(m, c.order ?? 0), 0) + 1;
+  await db.putCategory(cat
+    ? { ...cat, name: cleanName, icon: icon.value.trim() || '🏷️' }
+    : { id: uid(), name: cleanName, type: type.value, icon: icon.value.trim() || '🏷️', color: '#888888', order, hidden: false });
+  await loadCats();
+  render();
+}
+
+// ---------- Backup ----------
+
+async function exportBackup() {
+  const data = await db.exportAll();
+  const json = JSON.stringify(buildBackup(data, new Date().toISOString()));
+  const name = `so-thu-chi-${today()}.json`;
+  // iOS từng lỗi khi chia sẻ file kiểu lạ, nên thử application/json trước rồi tới text/plain.
+  const file = ['application/json', 'text/plain']
+    .map((type) => new File([json], name, { type }))
+    .find((f) => navigator.canShare?.({ files: [f] }));
+  const saved = await modal((close) => {
+    const area = h('textarea', { readonly: true }, json);
+    const url = file ? null : URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+    return [
+      h('h3', null, 'Xuất backup'),
+      h('p', null, `File gồm ${fmt(data.transactions.length)} giao dịch và ${data.categories.length} hạng mục. Chọn một cách lưu:`),
+      h('div', { class: 'btn-row' },
+        // Gọi share ngay trong cú chạm, không await gì trước đó, để Safari không chặn.
+        file && h('button', { class: 'btn', onclick: () => navigator.share({ files: [file], title: 'Backup Sổ Thu Chi' }).then(() => close(true), (e) => { if (e.name !== 'AbortError') toast(`Không chia sẻ được: ${e.message}`); }) }, 'Chia sẻ / Lưu vào Tệp'),
+        !file && h('a', { class: 'btn', href: url, download: name, onclick: () => setTimeout(() => close(true), 300) }, 'Tải file'),
+        h('button', { class: 'btn ghost', onclick: () => { area.select(); navigator.clipboard?.writeText(json).then(() => toast('Đã chép. Hãy dán vào Ghi chú hoặc Tệp rồi bấm Xong.'), () => toast('Hãy tự chép nội dung trong ô.')); } }, 'Chép nội dung')),
+      area,
+      h('div', { class: 'btn-row' },
+        h('button', { class: 'btn ghost', onclick: () => close(false) }, 'Đóng'),
+        h('button', { class: 'btn ghost', onclick: () => close(true) }, 'Xong, đã lưu')),
+    ];
+  });
+  if (saved) { await markBackedUp(); toast('Đã ghi nhận backup'); render(); }
+}
+
+// Chỉ in thời điểm xuất khi nó đúng là một mốc thời gian, không in chữ tuỳ ý từ file.
+function exportedLabel(v) {
+  const t = typeof v === 'string' && v.length <= 40 ? Date.parse(v) : NaN;
+  return Number.isFinite(t) ? new Date(t).toLocaleString('vi-VN') : 'không rõ';
+}
+
+async function importBackup() {
+  const picked = await pickFile();
+  if (!picked) return;
+  let obj;
+  try { obj = JSON.parse(picked.text); } catch { await alertBox('Không đọc được file', 'File không phải JSON hợp lệ.'); return; }
+  const v = validateBackup(obj);
+  if (!v.ok) {
+    const more = v.errors.length > 5 ? `\n… và ${v.errors.length - 5} lỗi khác.` : '';
+    await alertBox('File backup không hợp lệ', v.errors.slice(0, 5).join('\n') + more);
+    return;
+  }
+  const current = await db.countTransactions();
+  const ok = await confirmBox('Nhập backup?',
+    `File có ${fmt(v.data.transactions.length)} giao dịch, xuất lúc ${exportedLabel(obj.exportedAt)}.\n\nToàn bộ dữ liệu hiện có (${fmt(current)} giao dịch) sẽ bị thay bằng nội dung file.`,
+    'Thay dữ liệu', true);
+  if (!ok) return;
+  await db.replaceAll(v.data);
+  await markBackedUp(); // dữ liệu vừa lấy từ file nên file đó chính là bản backup
+  await loadCats();
+  state.form = blankForm();
+  toast('Đã nhập backup');
+  render();
+}
+
+// ---------- Nhập từ MoneyNote ----------
+
+async function importMoneyNote() {
+  const picked = await pickFile();
+  if (!picked) return;
+  const parsed = parseMoneyNote(picked.text, today());
+  if (!parsed.ok) { await alertBox('Không đọc được file', parsed.reason); return; }
+  const s = parsed.stats;
+  if (!s.total) { await alertBox('File không có giao dịch', 'Không có dòng nào nhập được.'); return; }
+  const existing = await db.countBySource(SOURCE);
+  const lines = [
+    `Sẽ nhập ${fmt(s.total)} giao dịch, từ ${dayLabel(s.firstDate)} tới ${dayLabel(s.lastDate)}.`,
+    `Tính tới hôm nay: ${fmt(s.upToToday.count)} giao dịch, thu ${fmt(s.upToToday.thu)}, chi ${fmt(s.upToToday.chi)}. Hãy so với số trong MoneyNote.`,
+    s.future ? `${s.future} giao dịch có ngày ở tương lai (bạn tự nhập) được giữ.` : null,
+    s.skippedFutureRecurring ? `Bỏ qua ${fmt(s.skippedFutureRecurring)} khoản lặp lại MoneyNote sinh sẵn cho tương lai.` : null,
+    s.uncategorized ? `${s.uncategorized} giao dịch không rõ hạng mục sẽ vào "Chưa phân loại".` : null,
+    parsed.errors.length ? `${parsed.errors.length} dòng không đọc được và sẽ bị bỏ:\n${parsed.errors.slice(0, 5).map((e) => `  dòng ${e.line}: ${e.reason}`).join('\n')}${parsed.errors.length > 5 ? '\n  …' : ''}` : null,
+    existing ? `\nĐang có ${fmt(existing)} giao dịch nhập từ MoneyNote. Chúng sẽ bị xoá và thay bằng lô này, kể cả những giao dịch bạn đã sửa trong app.` : null,
+  ].filter(Boolean).join('\n');
+  if (!await confirmBox('Nhập từ MoneyNote?', lines, existing ? 'Thay và nhập' : 'Nhập', !!existing)) return;
+  const plan = planImport(parsed, state.cats, DEFAULT_WALLET, uid);
+  await db.replaceSource(SOURCE, plan.newCategories, plan.transactions);
+  await bumpChanges(plan.transactions.length);
+  // Form có thể đang sửa một giao dịch MoneyNote vừa bị thay; bỏ nó để không ghi lại bản cũ.
+  state.form = blankForm();
+  await loadCats();
+  toast(`Đã nhập ${fmt(plan.transactions.length)} giao dịch`);
+  render();
+}
+
+// ---------- Service worker và cập nhật ----------
+
+let swReg = null;
+let reloading = false;
+const formDirty = () => !!(state.form.id || state.form.amount || state.form.note);
+
+function reloadForUpdate() {
+  if (reloading) return;
+  reloading = true;
+  location.reload();
+}
+
+async function registerSW() {
+  if (!('serviceWorker' in navigator)) return;
+  let controller = navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    const previous = controller;
+    controller = navigator.serviceWorker.controller;
+    if (!previous) return; // lần cài đầu tiên: trang đang chạy đúng bản vừa cache, không cần tải lại
+    // Bản mới đã nắm quyền. Đang nhập dở thì chỉ báo, không tải lại làm mất nội dung.
+    if (formDirty()) { state.updateReady = true; renderBanners(); } else reloadForUpdate();
+  });
+  swReg = await navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' });
+}
+
+function applyUpdate() { reloadForUpdate(); }
+
+async function checkUpdate() {
+  if (!swReg) { toast('App chưa cài chế độ offline'); return; }
+  try { await swReg.update(); } catch { toast('Không kiểm tra được. Máy đang không có mạng?'); return; }
+  toast(swReg.installing || swReg.waiting ? 'Có bản mới, đang tải…' : 'Đang dùng bản mới nhất');
+}
+
+// App iOS thường được khôi phục từ nền chứ không tải lại: sang ngày mới thì form phải theo ngày mới,
+// và đây cũng là lúc duy nhất để hỏi có bản mới không.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  swReg?.update().catch(() => {});
+  const now = today();
+  if (now === state.openedOn) return;
+  const stale = state.openedOn;
+  state.openedOn = now;
+  if (!state.form.id && state.form.date === stale) state.form.date = now;
+  if (state.day === stale) { state.day = now; state.month = monthOf(now); }
+  render();
+});
+
+// ---------- Khởi động ----------
+
+const VIEWS = { nhap: viewNhap, lich: viewLich, baocao: viewBaoCao, caidat: viewCaiDat };
+
+guard(async () => {
+  await loadCats();
+  await render();
+  // Xin lưu bền để hệ thống không dọn dữ liệu khi máy thiếu dung lượng.
+  navigator.storage?.persist?.().catch(() => {});
+  registerSW().catch((e) => console.warn('Không đăng ký được service worker', e));
+});

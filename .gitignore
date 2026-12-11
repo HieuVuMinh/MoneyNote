@@ -1,0 +1,7 @@
+node_modules/
+.DS_Store
+# Dữ liệu thu chi thật không bao giờ vào repo.
+*.csv
+!test/fixtures/*.csv
+so-thu-chi-*.json
+/private/

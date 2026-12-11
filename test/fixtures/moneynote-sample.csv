@@ -1,0 +1,34 @@
+#DAILY_DATAS
+inputDateString,amount,memo,categoryId,type,createdAt,updatedAt,fixedCostSettingId,accountingId
+2026/1/5,35000,,1,0,2026-01-05T00:00:00.000+07:00,2026-01-05T00:00:00.000+07:00,0,1
+2026/1/5,5000,,20,0,2026-01-05T00:00:00.000+07:00,2026-01-05T00:00:00.000+07:00,0,1
+2026/1/5,5000,,20,0,2026-01-05T00:00:00.000+07:00,2026-01-05T00:00:00.000+07:00,0,1
+2026/1/10,15000000,Lương tháng 1,12,1,2026-01-10T08:00:00.000+07:00,2026-01-10T08:00:00.000+07:00,0,1
+2026/2/1,99000,Nhạc,24,0,2026-02-01T00:00:00.000+07:00,2026-02-01T00:00:00.000+07:00,2,1
+2026/2/3,0,,19,0,2026-02-03T00:00:00.000+07:00,2026-02-03T00:00:00.000+07:00,0,1
+2026/2/4,120000,"Cà phê, bánh",1,0,2026-02-04T00:00:00.000+07:00,2026-02-04T00:00:00.000+07:00,0,1
+2026/2/6,70000,Lạ,-1,0,2026-02-06T00:00:00.000+07:00,2026-02-06T00:00:00.000+07:00,0,1
+2026/9/1,99000,Nhạc,24,0,2026-02-01T00:00:00.000+07:00,2026-02-01T00:00:00.000+07:00,2,1
+2030/9/1,99000,Nhạc,24,0,2026-02-01T00:00:00.000+07:00,2026-02-01T00:00:00.000+07:00,2,1
+2026/8/20,3000000,Vé máy bay,24,0,2026-02-07T00:00:00.000+07:00,2026-02-07T00:00:00.000+07:00,0,1
+2026/2/30,1000,Ngày sai,1,0,2026-02-07T00:00:00.000+07:00,2026-02-07T00:00:00.000+07:00,0,1
+2026/2/8,12.5,Số lẻ,1,0,2026-02-07T00:00:00.000+07:00,2026-02-07T00:00:00.000+07:00,0,1
+
+#CATEGORIES
+id,name,icon,color,type,index,accountingId,originId
+1,Ăn uống,categoryDefault0,ff8700,0,1,1,1
+12,Tiền lương,categoryDefault11,4eb46a,1,12,1,12
+19,PT,category108,ffe666,0,19,1,19
+20,Gửi xe,category98,ffe666,0,20,1,20
+24,Du lịch - giải trí,category3,00a0f5,0,24,1,24
+
+#FIXED_COST_SETTINGS
+id,startDate,endDate,title,amount,categoryId,frequency,type,createdAt,updatedAt,lastInsertedToDailyData,dayOffOption,accountingId
+2,2026/2/1,2050/12/31,Nhạc,99000,24,6,0,2026-02-01T00:00:00.000+07:00,2026-02-01T00:00:00.000+07:00,2050/12/1,0,1
+
+#ACCOUNT_BOOKINGS
+id,name,dayStartMonth,monthStartYear,dayStartCalendar,startDateOfMonthOption,themeIndex,initialBalance,isInitialBalanceVisible,currency,selectedMonthOption,includeUnbudgetedExpenses,selected
+1,Sổ Kế Toán,1,1,2,0,0,0,1,4,0,1,1
+
+#BUDGET_SETTINGS
+id,isForThisMonth,time,amount,tempCategoryId,accountingId
