@@ -271,13 +271,12 @@ function monthNav() {
 
 const monthTransactions = () => db.transactionsBetween(`${state.month}-01`, `${state.month}-31`);
 
-// Mũi tên tăng giảm so với kỳ trước. Chi tăng là xấu (đỏ), thu tăng là tốt (xanh).
 function deltaTag(type, current, previous, suffix = '') {
   const pct = compare(current, previous);
   if (pct === null) return null;
   if (pct === 0) return h('span', { class: 'delta' }, `= ${suffix}`.trim());
-  const good = type === 'chi' ? pct < 0 : pct > 0;
-  return h('span', { class: `delta ${good ? 'thu' : 'chi'}` }, `${pct > 0 ? '▲' : '▼'} ${fmt(Math.abs(pct))}%${suffix ? ` ${suffix}` : ''}`);
+  // Màu theo hướng, không theo loại: cao hơn kỳ trước là ▲ đỏ, thấp hơn là ▼ xanh, cho cả thu lẫn chi.
+  return h('span', { class: `delta ${pct > 0 ? 'chi' : 'thu'}` }, `${pct > 0 ? '▲' : '▼'} ${fmt(Math.abs(pct))}%${suffix ? ` ${suffix}` : ''}`);
 }
 
 // Mức chênh của một hạng mục hiện bằng số tiền, không bằng phần trăm:
@@ -285,8 +284,8 @@ function deltaTag(type, current, previous, suffix = '') {
 function diffTag(type, current, previous, suffix) {
   const diff = current - previous;
   if (diff === 0) return h('span', { class: 'delta' }, `= ${suffix}`);
-  const good = type === 'chi' ? diff < 0 : diff > 0;
-  return h('span', { class: `delta ${good ? 'thu' : 'chi'}` }, `${diff > 0 ? '▲' : '▼'} ${fmt(Math.abs(diff))} ${suffix}`);
+  // Số hiện là kỳ này trừ kỳ trước, có dấu. Cao hơn kỳ trước: ▲ đỏ; thấp hơn: ▼ xanh, cho cả thu lẫn chi.
+  return h('span', { class: `delta ${diff > 0 ? 'chi' : 'thu'}` }, `${diff > 0 ? '▲ +' : '▼ −'}${fmt(Math.abs(diff))} ${suffix}`);
 }
 
 // prevTxs: giao dịch của kỳ trước, nếu có thì hiện thêm mức tăng giảm.
