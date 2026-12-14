@@ -63,13 +63,17 @@ function modal(build) {
   });
 }
 
-const confirmBox = (title, text, okLabel, danger = false) => modal((close) => [
-  h('h3', null, title),
-  h('p', null, text),
-  h('div', { class: 'btn-row' },
-    h('button', { class: 'btn ghost', onclick: () => close(false) }, 'Huỷ'),
-    h('button', { class: `btn${danger ? ' danger' : ''}`, onclick: () => close(true) }, okLabel)),
-]);
+const confirmBox = (title, text, okLabel, danger = false) => {
+  const openedAt = Date.now();
+  return modal((close) => [
+    h('h3', null, title),
+    h('p', null, text),
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn ghost', onclick: () => close(false) }, 'Huỷ'),
+      // Bỏ qua cú chạm ngay sau khi hộp hiện: chạm đúp vào nút mở hộp có thể rơi trúng nút xác nhận.
+      h('button', { class: `btn${danger ? ' danger' : ''}`, onclick: () => { if (Date.now() - openedAt > 400) close(true); } }, okLabel)),
+  ]);
+};
 
 const alertBox = (title, text) => modal((close) => [
   h('h3', null, title), h('p', null, text),
@@ -276,6 +280,15 @@ function deltaTag(type, current, previous, suffix = '') {
   return h('span', { class: `delta ${good ? 'thu' : 'chi'}` }, `${pct > 0 ? '▲' : '▼'} ${fmt(Math.abs(pct))}%${suffix ? ` ${suffix}` : ''}`);
 }
 
+// Mức chênh của một hạng mục hiện bằng số tiền, không bằng phần trăm:
+// kỳ trước tiêu ít thì phần trăm nhảy rất mạnh (100k lên 400k là "tăng 300%") dù số tiền chênh nhỏ.
+function diffTag(type, current, previous, suffix) {
+  const diff = current - previous;
+  if (diff === 0) return h('span', { class: 'delta' }, `= ${suffix}`);
+  const good = type === 'chi' ? diff < 0 : diff > 0;
+  return h('span', { class: `delta ${good ? 'thu' : 'chi'}` }, `${diff > 0 ? '▲' : '▼'} ${fmt(Math.abs(diff))} ${suffix}`);
+}
+
 // prevTxs: giao dịch của kỳ trước, nếu có thì hiện thêm mức tăng giảm.
 function totalsCard(txs, prevTxs) {
   const thu = sum(txs, 'thu');
@@ -382,7 +395,7 @@ function breakdown(txs, type, title, onPick, prevTxs, prevWord) {
             h('span', { class: 'amt' }, fmt(amount))),
           h('div', { class: 'bar' }, h('i', { style: { width: `${pct}%`, background: c?.color || '#888888' } })),
           prevTxs && (prevBy.has(id)
-            ? deltaTag(type, amount, prevBy.get(id), prevWord)
+            ? diffTag(type, amount, prevBy.get(id), prevWord)
             : h('span', { class: 'delta' }, noPrevText(prevWord)))),
         h('span', { class: 'chev' }, '›'));
     }));
@@ -597,7 +610,8 @@ async function viewCaiDat() {
     h('span', { class: 'e' }, c.icon),
     h('span', { class: 'grow ellipsis', style: { opacity: c.hidden ? 0.45 : 1 } }, c.name, h('span', { class: 'muted' }, c.type === 'thu' ? '  · thu' : '')),
     h('button', { class: 'btn small ghost', onclick: () => guard(() => editCategory(c)) }, 'Sửa'),
-    h('button', { class: 'btn small ghost', onclick: () => guard(async () => { await db.putCategory({ ...c, hidden: !c.hidden }); await loadCats(); render(); }) }, c.hidden ? 'Hiện' : 'Ẩn'));
+    h('button', { class: 'btn small ghost', onclick: () => guard(async () => { await db.putCategory({ ...c, hidden: !c.hidden }); await loadCats(); render(); }) }, c.hidden ? 'Hiện' : 'Ẩn'),
+    h('button', { class: 'btn small ghost del', onclick: () => guard(() => deleteCategory(c)) }, 'Xoá'));
 
   return [
     h('div', { class: 'card' },
@@ -764,6 +778,40 @@ async function editBudgets() {
   await bumpChanges();
   toast('Đã lưu ngân sách');
   render();
+}
+
+const uncatId = (type) => `uncat-${type}`;
+
+// Xoá hạng mục sau khi hỏi lại. Giao dịch đã ghi không mất: chúng chuyển sang "Chưa phân loại".
+let deletingCategory = false;
+async function deleteCategory(cat) {
+  if (deletingCategory) return; // chạm đúp không mở hai hộp xác nhận
+  deletingCategory = true;
+  try { await deleteCategoryNow(cat); } finally { deletingCategory = false; }
+}
+async function deleteCategoryNow(cat) {
+  if (state.cats.filter((c) => c.type === cat.type).length <= 1) { await alertBox('Không xoá được', `Đây là hạng mục ${cat.type} cuối cùng. Cần ít nhất một hạng mục để nhập giao dịch.`); return; }
+  const used = (await db.allTransactions()).filter((t) => t.categoryId === cat.id).length;
+  if (used && cat.id === uncatId(cat.type)) { await alertBox('Không xoá được', `"${cat.name}" đang giữ ${fmt(used)} giao dịch chưa phân loại. Hãy chuyển các giao dịch đó sang hạng mục khác trước.`); return; }
+  const rules = state.recurring.filter((r) => r.categoryId === cat.id).length;
+  const target = catById(uncatId(cat.type))?.name || 'Chưa phân loại'; // người dùng có thể đã đổi tên hạng mục nhận
+  const text = [
+    used ? `${fmt(used)} giao dịch thuộc hạng mục này sẽ chuyển sang "${target}", không bị xoá.` : 'Hạng mục này chưa có giao dịch nào.',
+    rules ? `${rules} khoản lặp lại của hạng mục này sẽ bị gỡ.` : '',
+    budgetOf(cat.id) ? 'Mức ngân sách của hạng mục này sẽ bị gỡ.' : '',
+    'Không hoàn tác được.',
+  ].filter(Boolean).join(' ');
+  if (!(await confirmBox(`Xoá hạng mục "${cat.name}"?`, text, 'Xoá', true))) return;
+  const order = state.cats.reduce((m, c) => Math.max(m, c.order ?? 0), 0) + 1;
+  const fallback = { id: uncatId(cat.type), name: 'Chưa phân loại', type: cat.type, icon: '❔', color: '#888888', order, hidden: false };
+  const done = await db.deleteCategory(cat.id, fallback, Date.now());
+  await bumpChanges(done.moved + done.rules + 1);
+  await loadCats();
+  await loadPlan();
+  if (state.form.categoryId === cat.id) state.form = blankForm();
+  Object.assign(state.report, { cat: null, stack: [], pick: null });
+  render();
+  toast(done.moved ? `Đã xoá, chuyển ${fmt(done.moved)} giao dịch sang "${target}"` : 'Đã xoá hạng mục');
 }
 
 async function editCategory(cat) {

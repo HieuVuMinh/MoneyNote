@@ -47,6 +47,7 @@ button { cursor: pointer; border: 0; background: none; padding: 0; touch-action:
 .btn.ghost { background: transparent; color: var(--accent); border: 1px solid var(--line); }
 .btn.danger { background: var(--chi); color: #fff; }
 .btn.small { padding: 7px 12px; font-size: 14px; border-radius: 9px; }
+.btn.ghost.del { color: var(--chi); }
 .btn[disabled] { opacity: .4; }
 .btn-row { display: flex; gap: 8px; margin-top: 10px; }
 .btn-row > * { flex: 1; }

@@ -78,6 +78,39 @@ export const db = {
 
   categories: async () => (await run(['categories'], 'readonly', (s) => all(s.categories))).sort((a, b) => a.order - b.order),
   putCategory: (c) => run(['categories'], 'readwrite', (s) => { s.categories.put(c); }),
+  // Xoá một hạng mục trong một transaction. Giao dịch của nó không bị xoá mà chuyển sang `fallback`
+  // (hạng mục "Chưa phân loại", được tạo nếu chưa có); khoản lặp lại và mức ngân sách của nó bị gỡ.
+  // Trả { moved, rules }: số giao dịch đã chuyển và số khoản lặp lại đã gỡ.
+  deleteCategory: (id, fallback, now) => run(['transactions', 'categories', 'settings'], 'readwrite', (s) => {
+    const out = { moved: 0, rules: 0 };
+    s.transactions.openCursor().onsuccess = (e) => {
+      const cur = e.target.result;
+      if (!cur) return;
+      if (cur.value.categoryId === id) {
+        if (!out.moved) s.categories.get(fallback.id).onsuccess = (g) => { if (!g.target.result) s.categories.put(fallback); };
+        out.moved += 1;
+        cur.update({ ...cur.value, categoryId: fallback.id, updatedAt: now });
+      }
+      cur.continue();
+    };
+    s.categories.delete(id);
+    const rec = s.settings.get('recurring');
+    rec.onsuccess = () => {
+      const rules = rec.result?.value || [];
+      const kept = rules.filter((r) => r.categoryId !== id);
+      out.rules = rules.length - kept.length;
+      if (out.rules) s.settings.put({ key: 'recurring', value: kept });
+    };
+    const bud = s.settings.get('budgets');
+    bud.onsuccess = () => {
+      const b = bud.result?.value;
+      if (!b?.byCat || !Object.hasOwn(b.byCat, id)) return;
+      const byCat = { ...b.byCat };
+      delete byCat[id];
+      s.settings.put({ key: 'budgets', value: { ...b, byCat } });
+    };
+    return () => out;
+  }),
   wallets: () => run(['wallets'], 'readonly', (s) => all(s.wallets)),
 
   getSetting: (key) => run(['settings'], 'readonly', (s) => { const r = s.settings.get(key); return () => r.result?.value; }),
