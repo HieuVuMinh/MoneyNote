@@ -9,6 +9,7 @@ const main = document.getElementById('main');
 const bannersEl = document.getElementById('banners');
 const tabsEl = document.getElementById('tabs');
 const toastEl = document.getElementById('toast');
+const scrollEl = document.getElementById('scroll');
 
 const blankForm = (type = 'chi', date = today()) => ({ id: null, type, amount: '', categoryId: null, date, note: '' });
 const state = {
@@ -146,9 +147,16 @@ async function renderBanners() {
   bannersEl.replaceChildren(...out);
 }
 
+// Bàn phím iOS đẩy cả trang lên để lộ ô đang nhập và đôi khi không trả về khi đóng.
+// Trang không tự cuộn được, nên phải tự kéo về, nếu không sẽ hở một dải trống dưới đáy.
+document.addEventListener('focusout', () => setTimeout(() => {
+  if (!document.activeElement?.matches('input, select, textarea') && (scrollY || scrollX)) scrollTo(0, 0);
+}, 100));
+
 tabsEl.addEventListener('click', (e) => {
   const b = e.target.closest('button[data-tab]');
   if (!b) return;
+  if (state.tab !== b.dataset.tab) scrollEl.scrollTo(0, 0); // sang tab khác thì bắt đầu từ đầu trang
   state.tab = b.dataset.tab;
   render();
 });
@@ -333,7 +341,7 @@ function reportGo(change, month) {
   r.stack.push({ scope: r.scope, year: r.year, pick: r.pick, cat: r.cat, month: state.month, day: state.day });
   Object.assign(r, { pick: null }, change);
   if (month) setMonth(month);
-  scrollTo(0, 0);
+  scrollEl.scrollTo(0, 0);
   render();
 }
 
@@ -345,7 +353,7 @@ function reportBack() {
     Object.assign(r, { scope: prev.scope, year: prev.year, pick: prev.pick, cat: prev.cat });
     state.month = prev.month; state.day = prev.day;
   } else r.cat = null;
-  scrollTo(0, 0);
+  scrollEl.scrollTo(0, 0);
   render();
 }
 
